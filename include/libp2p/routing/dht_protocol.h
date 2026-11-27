@@ -6,6 +6,9 @@
 #include "libp2p/peer/providerstore.h"
 #include "libp2p/record/message.h"
 
+struct Dialer;
+struct Libp2pPeer;
+
 /***
  * This is where kademlia and dht talk to the outside world
  */
@@ -27,6 +30,16 @@ struct Libp2pProtocolHandler* libp2p_routing_dht_build_protocol_handler(struct P
  * @returns true(1) on success, otherwise false(0)
  */
 int libp2p_routing_dht_upgrade_stream(struct SessionContext* context);
+
+/**
+ * Open a proper per-stream multistream-negotiated /ipfs/kad/1.0.0 channel on
+ * the peer's yamux session and stash it on the session context. Messages
+ * written/read afterwards go through spec msgio varint framing.
+ * @param dialer the dialer used to open the protocol stream
+ * @param peer the connected peer (peer->sessionContext must exist)
+ * @returns true(1) on success (or already upgraded), false(0) otherwise
+ */
+int libp2p_routing_dht_upgrade_stream_with_dialer(const struct Dialer* dialer, struct Libp2pPeer* peer);
 
 /**
  * Handle a client requesting an upgrade to the DHT protocol

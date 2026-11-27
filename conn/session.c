@@ -38,6 +38,7 @@ struct SessionContext* libp2p_session_context_new() {
 		context->shared_key_size = 0;
 		context->traffic_type = TCP;
 		context->bitswap_stream = NULL;
+		context->kad_stream = NULL;
 	}
 	return context;
 }

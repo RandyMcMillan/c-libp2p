@@ -64,6 +64,7 @@ struct SessionContext {
 	size_t remote_ephemeral_public_key_size;
 	// protocol-specific streams opened during handshake
 	struct Stream* bitswap_stream;
+	struct Stream* kad_stream;
 };
 
 /***

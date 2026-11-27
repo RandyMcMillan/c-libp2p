@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "libp2p/crypto/encoding/base58.h"
+#include "libp2p/conn/dialer.h"
 #include "libp2p/net/stream.h"
 #include "libp2p/os/utils.h"
 #include "libp2p/routing/dht_protocol.h"
@@ -107,6 +108,9 @@ static void libp2p_routing_dht_add_closer_peers(struct KademliaMessage* message,
 
 /**
  * Take existing stream and upgrade to the Kademlia / DHT protocol/codec
+ * (legacy raw protocol-line exchange on the session default stream; kept for
+ * the v1 swarm path and tests. New code should use
+ * libp2p_routing_dht_upgrade_stream_with_dialer.)
  * @param context the context
  * @returns true(1) on success, otherwise false(0)
  */
@@ -138,6 +142,29 @@ int libp2p_routing_dht_upgrade_stream(struct SessionContext* context) {
 	libp2p_stream_message_free(results);
 	results = NULL;
 	return retVal;
+}
+
+/**
+ * Open a spec-framed /ipfs/kad/1.0.0 stream on the peer's yamux session:
+ * multistream-select per new stream, msgio varint framing afterwards.
+ * Idempotent per session context.
+ */
+int libp2p_routing_dht_upgrade_stream_with_dialer(const struct Dialer* dialer, struct Libp2pPeer* peer) {
+	if (peer == NULL || peer->sessionContext == NULL) {
+		libp2p_logger_error("dht_protocol", "upgrade_with_dialer: peer has no session context.\n");
+		return 0;
+	}
+	if (peer->sessionContext->kad_stream != NULL)
+		return 1;
+	struct Stream* kad_stream = libp2p_conn_dialer_get_stream(dialer, peer, "/ipfs/kad/1.0.0\n");
+	if (kad_stream == NULL) {
+		libp2p_logger_error("dht_protocol", "upgrade_with_dialer: could not open kad stream.\n");
+		return 0;
+	}
+	peer->sessionContext->kad_stream = kad_stream;
+	libp2p_logger_debug("dht_protocol", "kad stream negotiated with %s\n",
+	                    peer->id != NULL ? (char*)peer->id : "(unknown)");
+	return 1;
 }
 
 /**
@@ -541,8 +568,11 @@ int libp2p_routing_dht_handle_message(struct Stream* stream, struct DhtContext* 
  */
 int libp2p_routing_dht_receive_message(struct SessionContext* sessionContext, struct KademliaMessage** result) {
 	struct StreamMessage* results = NULL;
+	struct Stream* stream = sessionContext->kad_stream != NULL
+	                            ? sessionContext->kad_stream
+	                            : sessionContext->default_stream;
 
-	if (!sessionContext->default_stream->read(sessionContext, &results, 5)) {
+	if (!stream->read(sessionContext->kad_stream != NULL ? stream->stream_context : sessionContext, &results, 5)) {
 		libp2p_logger_error("online", "Attempted to read from Kademlia stream, but could not.\n");
 		goto exit;
 	}
@@ -573,6 +603,18 @@ int libp2p_routing_dht_send_message(struct SessionContext* sessionContext, struc
 	protobuf = (unsigned char*)malloc(protobuf_size);
 	libp2p_message_protobuf_encode(message, &protobuf[0], protobuf_size, &protobuf_size);
 
+	if (sessionContext->kad_stream != NULL) {
+		/* Spec path: the kad stream is multistream-negotiated and its write
+		 * applies msgio varint framing. */
+		outgoing.data = protobuf;
+		outgoing.data_size = protobuf_size;
+		if (!sessionContext->kad_stream->write(sessionContext->kad_stream->stream_context, &outgoing)) {
+			libp2p_logger_error("dht_protocol", "send_message: Attempted to write to kad stream, but could not.\n");
+			goto exit;
+		}
+		retVal = 1;
+		goto exit;
+	}
 
 	// upgrade to kademlia protocol
 	if (!libp2p_routing_dht_upgrade_stream(sessionContext)) {
@@ -616,8 +658,9 @@ int libp2p_routing_dht_send_message_nearest_x(const struct Dialer* dialer, struc
 			continue;
 		// connect (if not connected)
 		if (libp2p_peer_connect(dialer, remote_peer, peerstore, datastore, 5)) {
-			// send message
-			if (libp2p_routing_dht_send_message(remote_peer->sessionContext, msg))
+			// make sure the spec-framed kad stream is negotiated, then send
+			if (libp2p_routing_dht_upgrade_stream_with_dialer(dialer, remote_peer) &&
+				libp2p_routing_dht_send_message(remote_peer->sessionContext, msg))
 				numSent++;
 		}
 	}
