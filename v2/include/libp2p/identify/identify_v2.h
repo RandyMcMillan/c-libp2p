@@ -32,6 +32,16 @@ void libp2p_identify_info_free(IdentifyInfo* info);
 int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2Peerstore* peerstore);
 
 /**
+ * Receive one Identify message (msgio varint-length-delimited protobuf) from
+ * a v2 stream and fold it into the given (v2) peer. Used for the inbound
+ * identify exchange and for /ipfs/id/push/1.0.0 streams.
+ * @param stream the v2 stream to read from
+ * @param peer the v2 Libp2pPeer to update (must not be NULL)
+ * @returns 1 on success, 0 on failure
+ */
+int libp2p_identify_receive(struct Libp2pV2Stream* stream, struct Libp2pPeer* peer);
+
+/**
  * Receive and parse an Identify message from a v2 Stream.
  * @param stream The Yamux sub-stream to read from.
  * @param peer The peer struct to populate with remote identify info.

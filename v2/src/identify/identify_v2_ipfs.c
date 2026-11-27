@@ -54,6 +54,7 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
     /* Application protocols we serve inbound (announced via Identify). */
     static const char* served_protocols[] = {
         "/ipfs/id/1.0.0",
+        "/ipfs/id/push/1.0.0",
         "/ipfs/ping/1.0.0",
         "/ipfs/kad/1.0.0",
         "/ipfs/bitswap/1.2.0",
