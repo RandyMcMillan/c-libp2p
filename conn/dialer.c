@@ -528,3 +528,62 @@ struct Stream* libp2p_conn_dialer_get_stream(const struct Dialer* dialer, const 
 		return NULL;
 	return dialer_open_protocol_stream(dialer, (struct Libp2pPeer*)peer, protocol, 10);
 }
+
+/**
+ * Like libp2p_conn_dialer_get_stream, but returns the underlying yamux
+ * channel for protocols whose payload exchange is UNFRAMED (go-libp2p ping
+ * writes raw 32-byte payloads, no msgio). The multistream-select negotiation
+ * still runs; only the application data bypasses the framing layer.
+ * NOTE: the internal multistream wrapper object is intentionally leaked (it
+ * stays idle); the returned channel owns the stream lifecycle.
+ */
+struct Stream* libp2p_conn_dialer_get_raw_stream(const struct Dialer* dialer, struct Libp2pPeer* peer, const char* protocol, int timeout_secs) {
+	if (dialer == NULL || peer == NULL || protocol == NULL)
+		return NULL;
+	if (peer->sessionContext == NULL || peer->sessionContext->default_stream == NULL
+			|| peer->sessionContext->default_stream->stream_type != STREAM_TYPE_YAMUX) {
+		libp2p_logger_error("dialer", "get_raw_stream: peer has no yamux session.\n");
+		return NULL;
+	}
+	struct YamuxContext* ctx = libp2p_yamux_get_context(peer->sessionContext->default_stream->stream_context);
+	struct Stream* channel = yamux_channel_new(ctx, 0, NULL);
+	if (channel == NULL || channel->channel == 0) {
+		libp2p_logger_error("dialer", "get_raw_stream: unable to create yamux channel.\n");
+		return NULL;
+	}
+	struct YamuxChannelContext* channel_ctx = libp2p_yamux_get_channel_context(channel->stream_context);
+	struct Stream* ms = libp2p_net_multistream_stream_new(channel, 0);
+	if (ms == NULL) {
+		libp2p_logger_error("dialer", "get_raw_stream: unable to create multistream over yamux.\n");
+		return NULL;
+	}
+	if (!dialer_pump_yamux_for_channel(ctx, channel_ctx, timeout_secs)) {
+		libp2p_logger_error("dialer", "get_raw_stream: timed out waiting for multistream ack.\n");
+		return NULL;
+	}
+	struct StreamMessage* ms_ack = NULL;
+	if (!ms->read(ms->stream_context, &ms_ack, timeout_secs) || ms_ack == NULL) {
+		libp2p_logger_error("dialer", "get_raw_stream: unable to read multistream ack.\n");
+		return NULL;
+	}
+	libp2p_net_multistream_handle_message(ms_ack, ms, NULL);
+	libp2p_stream_message_free(ms_ack);
+	struct StreamMessage proto_msg;
+	proto_msg.data = (uint8_t*)protocol;
+	proto_msg.data_size = strlen(protocol);
+	if (!ms->write(ms->stream_context, &proto_msg)) {
+		libp2p_logger_error("dialer", "get_raw_stream: unable to send protocol id.\n");
+		return NULL;
+	}
+	if (!dialer_pump_yamux_for_channel(ctx, channel_ctx, timeout_secs)) {
+		libp2p_logger_error("dialer", "get_raw_stream: timed out waiting for protocol ack.\n");
+		return NULL;
+	}
+	struct StreamMessage* proto_ack = NULL;
+	if (!ms->read(ms->stream_context, &proto_ack, timeout_secs) || proto_ack == NULL) {
+		libp2p_logger_error("dialer", "get_raw_stream: unable to read protocol ack.\n");
+		return NULL;
+	}
+	libp2p_stream_message_free(proto_ack);
+	return channel;
+}

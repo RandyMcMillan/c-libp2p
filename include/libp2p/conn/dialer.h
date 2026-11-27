@@ -88,3 +88,15 @@ struct Stream* libp2p_conn_dialer_get_connection(const struct Dialer* dialer, co
  */
 struct Stream* libp2p_conn_dialer_get_stream(const struct Dialer* dialer, const struct Libp2pPeer* peer, const char* protocol);
 
+/**
+ * Open a protocol stream like libp2p_conn_dialer_get_stream, but return the
+ * underlying yamux channel for protocols with UNFRAMED payload exchange
+ * (e.g. /ipfs/ping/1.0.0, whose 32-byte payloads carry no msgio varint).
+ * @param dialer the dialer
+ * @param peer the connected peer (sessionContext->default_stream must be yamux)
+ * @param protocol the protocol id including the trailing '\n'
+ * @param timeout_secs timeout for each handshake step
+ * @returns the negotiated yamux channel, or NULL on error
+ */
+struct Stream* libp2p_conn_dialer_get_raw_stream(const struct Dialer* dialer, struct Libp2pPeer* peer, const char* protocol, int timeout_secs);
+
