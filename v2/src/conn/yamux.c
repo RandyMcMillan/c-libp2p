@@ -47,7 +47,36 @@ struct YamuxSession {
     int closed;
     uint32_t ping_seq;
     struct YamuxPendingInbound* pending_inbound;
+    /* Outstanding-stream refcount: the session struct (and underlying
+     * connection) lives until the owner AND every accepted/opened stream
+     * have released it. Without this, stream close() after the owner's
+     * session_free (e.g. dispatch threads holding accepted streams when the
+     * peer hangs up) dereferences freed memory. */
+    int ref_count;
 };
+
+static void yamux_session_acquire(struct YamuxSession* session) {
+    if (session != NULL)
+        __sync_add_and_fetch(&session->ref_count, 1);
+}
+
+static void yamux_session_release(struct YamuxSession* session) {
+    if (session == NULL)
+        return;
+    if (__sync_sub_and_fetch(&session->ref_count, 1) > 0)
+        return;
+    if (session->underlying_stream != NULL && !session->closed)
+        session->underlying_stream->close(session->underlying_stream);
+    struct YamuxPendingInbound* pending = session->pending_inbound;
+    while (pending) {
+        struct YamuxPendingInbound* next = pending->next;
+        if (pending->data)
+            free(pending->data);
+        free(pending);
+        pending = next;
+    }
+    free(session);
+}
 
 struct YamuxStreamContext {
     struct YamuxSession* session;
@@ -325,14 +354,16 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
 
     if (stream->stream_context != NULL) {
         struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
-        if (!ctx->closed && !ctx->session->closed && ctx->session->underlying_stream != NULL) {
-            yamux_send_header(ctx->session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
+        struct YamuxSession* session = ctx->session;
+        if (!ctx->closed && !session->closed && session->underlying_stream != NULL) {
+            yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
         }
         ctx->closed = 1;
         if (ctx->read_buffer)
             free(ctx->read_buffer);
         free(ctx);
         stream->stream_context = NULL;
+        yamux_session_release(session);
     }
     free(stream);
 }
@@ -349,6 +380,7 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         session->closed = 0;
         session->ping_seq = 1;
         session->pending_inbound = NULL;
+        session->ref_count = 1;
     }
     return session;
 }
@@ -518,6 +550,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     ctx->syn_ack_received = 1;
     libp2p_v2_logger_info("yamux", "stream %u: open ACK seen, returning stream %p\n",
                           ctx->stream_id, (void*)stream);
+    yamux_session_acquire(session);
     return stream;
 }
 
@@ -597,6 +630,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
         free(ctx);
         return NULL;
     }
+    yamux_session_acquire(session);
 
     stream->stream_context = ctx;
     stream->read = yamux_stream_read;
@@ -655,18 +689,7 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
 }
 
 void libp2p_yamux_session_free(struct YamuxSession* session) {
-    if (session != NULL) {
-        if (session->underlying_stream != NULL && !session->closed) {
-            session->underlying_stream->close(session->underlying_stream);
-        }
-        struct YamuxPendingInbound* pending = session->pending_inbound;
-        while (pending) {
-            struct YamuxPendingInbound* next = pending->next;
-            if (pending->data)
-                free(pending->data);
-            free(pending);
-            pending = next;
-        }
-        free(session);
-    }
+    /* Drop the owner's reference; the struct survives until every accepted
+     * or opened stream has also been closed. */
+    yamux_session_release(session);
 }
