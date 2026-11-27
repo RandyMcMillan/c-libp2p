@@ -201,9 +201,8 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
 
     struct NoiseStreamContext* ctx = (struct NoiseStreamContext*)stream->stream_context;
 
-    pthread_mutex_lock(&ctx->rw_mutex);
-
     /* Serve any decrypted plaintext buffered from a previous Noise frame. */
+    pthread_mutex_lock(&ctx->rw_mutex);
     if (ctx->read_pos < ctx->read_len) {
         size_t avail = ctx->read_len - ctx->read_pos;
         size_t to_copy = count < avail ? count : avail;
@@ -213,58 +212,57 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
             ctx->read_pos = 0;
             ctx->read_len = 0;
         }
-        libp2p_v2_logger_info("noise", "served %zu buffered plaintext bytes (count=%zu)\n", to_copy, count);
         pthread_mutex_unlock(&ctx->rw_mutex);
+        libp2p_v2_logger_info("noise", "served %zu buffered plaintext bytes (count=%zu)\n", to_copy, count);
         return (ssize_t)to_copy;
     }
+    pthread_mutex_unlock(&ctx->rw_mutex);
+
+    /* The blocking raw read happens WITHOUT rw_mutex: a dedicated reader
+     * thread blocks here waiting for the peer, and it must not starve
+     * concurrent writers, which only need rw_mutex for crypto state. Raw
+     * reads are serialized by the yamux single-reader design. */
 
     unsigned char frame_header[2];
     ssize_t ret = ctx->raw_stream->read(ctx->raw_stream, frame_header, 2);
-    if (ret != 2) {
-        pthread_mutex_unlock(&ctx->rw_mutex);
+    if (ret != 2)
         return -1;
-    }
 
     uint16_t frame_len = (frame_header[0] << 8) | frame_header[1];
-    if (frame_len > 65535 || frame_len < NOISE_TAGLEN) {
-        pthread_mutex_unlock(&ctx->rw_mutex);
+    if (frame_len > 65535 || frame_len < NOISE_TAGLEN)
         return -1;
-    }
 
     unsigned char* cipher_buf = malloc(frame_len);
-    if (!cipher_buf) {
-        pthread_mutex_unlock(&ctx->rw_mutex);
+    if (!cipher_buf)
         return -1;
-    }
 
     size_t total_read = 0;
     while (total_read < frame_len) {
         ret = ctx->raw_stream->read(ctx->raw_stream, cipher_buf + total_read, frame_len - total_read);
         if (ret <= 0) {
             free(cipher_buf);
-            pthread_mutex_unlock(&ctx->rw_mutex);
             return -1;
         }
         total_read += ret;
     }
 
     size_t plaintext_len = frame_len - NOISE_TAGLEN;
+
+    pthread_mutex_lock(&ctx->rw_mutex);
     if (plaintext_len > sizeof(ctx->read_buf)) {
-        free(cipher_buf);
         pthread_mutex_unlock(&ctx->rw_mutex);
+        free(cipher_buf);
         return -1;
     }
 
     if (!noise_decrypt(ctx->read_key, ctx->read_nonce, NULL, 0, cipher_buf, frame_len, ctx->read_buf)) {
-        free(cipher_buf);
         pthread_mutex_unlock(&ctx->rw_mutex);
+        free(cipher_buf);
         return -1;
     }
 
     ctx->read_nonce++;
     free(cipher_buf);
-
-    libp2p_v2_logger_info("noise", "read new frame plaintext_len=%zu (count=%zu)\n", plaintext_len, count);
 
     size_t to_copy = count < plaintext_len ? count : plaintext_len;
     memcpy(buf, ctx->read_buf, to_copy);
@@ -276,6 +274,7 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
     }
 
     pthread_mutex_unlock(&ctx->rw_mutex);
+    DBG_SCOPE("noise", "read new frame plaintext_len=%zu served=%zu\n", plaintext_len, to_copy);
     return (ssize_t)to_copy;
 }
 
