@@ -29,6 +29,9 @@ struct Libp2pV2Peerstore {
     /* Listen addresses for Identify protocol */
     char** listen_addrs;
     size_t listen_addrs_count;
+    /* Supported application protocols announced in Identify (field 3) */
+    char** protocols;
+    size_t protocols_count;
 };
 
 struct Libp2pV2Peerstore* libp2p_v2_peerstore_new(const char* local_peer_id);

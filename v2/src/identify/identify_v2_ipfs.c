@@ -51,6 +51,19 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
         }
     }
 
+    /* Application protocols we serve inbound (announced via Identify). */
+    static const char* served_protocols[] = {
+        "/ipfs/id/1.0.0",
+        "/ipfs/kad/1.0.0",
+        "/ipfs/bitswap/1.2.0",
+    };
+    v2_ps->protocols_count = sizeof(served_protocols) / sizeof(served_protocols[0]);
+    v2_ps->protocols = (char**)calloc(v2_ps->protocols_count, sizeof(char*));
+    if (v2_ps->protocols) {
+        for (size_t i = 0; i < v2_ps->protocols_count; i++)
+            v2_ps->protocols[i] = strdup(served_protocols[i]);
+    }
+
     int ret = libp2p_identify_send_response(stream, v2_ps);
     libp2p_v2_peerstore_free(v2_ps);
     return ret;

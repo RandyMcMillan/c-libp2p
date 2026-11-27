@@ -130,6 +130,18 @@ int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2
         }
     }
 
+    /* Field 3: protocols (repeated string). Peers use this to decide whether
+     * we are worth querying (e.g. kad-dht only queries peers advertising
+     * /ipfs/kad/1.0.0). */
+    if (peerstore->protocols) {
+        for (size_t i = 0; i < peerstore->protocols_count; i++) {
+            if (!protobuf_encode_string(3, WIRETYPE_LENGTH_DELIMITED, peerstore->protocols[i],
+                                        buf + written, sizeof(buf) - written, &bytes))
+                return 0;
+            written += bytes;
+        }
+    }
+
     /* go-libp2p sends Identify as a length-delimited (msgio) protobuf. */
     unsigned char len_buf[16];
     size_t len_bytes = 0;

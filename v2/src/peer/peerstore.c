@@ -102,6 +102,13 @@ void libp2p_v2_peerstore_free(struct Libp2pV2Peerstore* peerstore) {
         free(peerstore->listen_addrs);
     }
 
+    if (peerstore->protocols != NULL) {
+        for (size_t i = 0; i < peerstore->protocols_count; i++) {
+            free(peerstore->protocols[i]);
+        }
+        free(peerstore->protocols);
+    }
+
     struct PeerEntry* current = peerstore->head;
     while (current != NULL) {
         struct PeerEntry* next = current->next;
