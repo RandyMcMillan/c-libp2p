@@ -393,8 +393,15 @@ int yamux_decode(void* context, const uint8_t* incoming, size_t incoming_size, s
           	}
         }
         else {
-        	libp2p_logger_error("yamux", "We had a (probably) new frame, but the flags didn't seem right.");
-            return -EPROTO;
+        	/* Benign: DATA / WINDOW_UPDATE / FIN / RST for a stream we consider
+        	 * closed (or never saw). go-yamux discards these too; the
+        	 * connection must stay alive. The payload is already buffered in
+        	 * `incoming`, so dropping costs nothing. Returning 0 (handled, no
+        	 * message) keeps the read pump running. */
+        	libp2p_logger_debug("yamux", "Discarding %s frame for unknown/closed stream %d (len %u).\n",
+        	                    f.type == yamux_frame_data ? "DATA" : f.type == yamux_frame_window_update ? "WINDOW_UPDATE" : "control",
+        	                    f.streamid, f.length);
+        	return 0;
         }
     }
 	return 0;
