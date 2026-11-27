@@ -8,6 +8,7 @@
 #include "libp2p/routing/dht_protocol.h"
 #include "libp2p/routing/dht_utils.h"
 #include "libp2p/record/message.h"
+#include "libp2p/utils/debug.h"
 #include "libp2p/utils/linked_list.h"
 #include "libp2p/utils/logger.h"
 #include "libp2p/conn/session.h"
@@ -399,10 +400,12 @@ int libp2p_routing_dht_handle_get_value(struct Stream* stream, struct KademliaMe
 		memset(key, 0, sz);
 		unsigned char* ptr = &key[0];
 		libp2p_crypto_encoding_base58_encode((unsigned char*)message->key, message->key_size, &ptr, &sz);
+		DBG_SCOPE("dht_serve", "handle_get_value: no local value for key %s\n", key);
 		libp2p_logger_debug("dht_protocol", "handle_get_value: Unable to get key %s from filestore.\n", key);
 		return 0;
 	}
 
+	DBG_SCOPE("dht_serve", "handle_get_value: serving %zu bytes for requested key\n", data_size);
 	libp2p_logger_debug("dht_protocol", "handle_get_value: value retrieved from the datastore\n");
 
 	struct Libp2pRecord *record = libp2p_record_new();
@@ -656,13 +659,17 @@ int libp2p_routing_dht_send_message_nearest_x(const struct Dialer* dialer, struc
 		struct Libp2pPeer* remote_peer = nearest[i];
 		if (remote_peer == NULL || remote_peer->is_local)
 			continue;
-		// connect (if not connected)
-		if (libp2p_peer_connect(dialer, remote_peer, peerstore, datastore, 5)) {
-			// make sure the spec-framed kad stream is negotiated, then send
-			if (libp2p_routing_dht_upgrade_stream_with_dialer(dialer, remote_peer) &&
-				libp2p_routing_dht_send_message(remote_peer->sessionContext, msg))
-				numSent++;
+		/* Reuse the existing session when already connected; the legacy
+		 * join_swarm dialer is not safe to re-run on a live connection. */
+		if (remote_peer->connection_type != CONNECTION_TYPE_CONNECTED ||
+			remote_peer->sessionContext == NULL) {
+			if (!libp2p_peer_connect(dialer, remote_peer, peerstore, datastore, 5))
+				continue;
 		}
+		// make sure the spec-framed kad stream is negotiated, then send
+		if (libp2p_routing_dht_upgrade_stream_with_dialer(dialer, remote_peer) &&
+			libp2p_routing_dht_send_message(remote_peer->sessionContext, msg))
+			numSent++;
 	}
 	free(nearest);
 	return numSent > 0;
