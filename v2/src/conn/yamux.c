@@ -260,17 +260,6 @@ static int yamux_route_data_to_stream(struct YamuxSession* session,
     return 1;
 }
 
-static int yamux_pending_exists(struct YamuxSession* session, uint32_t stream_id)
-{
-    struct YamuxPendingInbound* current = session->pending_inbound;
-    while (current) {
-        if (current->stream_id == stream_id)
-            return 1;
-        current = current->next;
-    }
-    return 0;
-}
-
 static int yamux_handle_control_frame(struct YamuxSession* session, const struct YamuxHeader* hdr)
 {
     if (hdr->type == YAMUX_TYPE_PING) {
@@ -346,154 +335,30 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
 
     struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
 
-    /* Server sessions: the single reader thread owns the wire and routes
-     * frames into per-stream buffers; reads wait here and never touch the
-     * underlying stream. */
-    if (ctx->session->is_server) {
-        pthread_mutex_lock(&ctx->buf_mutex);
-        for (;;) {
-            if (ctx->read_buffer != NULL && ctx->read_buffer_pos < ctx->read_buffer_len) {
-                size_t avail = ctx->read_buffer_len - ctx->read_buffer_pos;
-                size_t to_copy = count < avail ? count : avail;
-                memcpy(buf, ctx->read_buffer + ctx->read_buffer_pos, to_copy);
-                ctx->read_buffer_pos += to_copy;
-                DBG_SCOPE("yamux_read", "stream %u: served %zu/%zu avail (pos=%zu len=%zu)\n",
-                          ctx->stream_id, to_copy, avail, ctx->read_buffer_pos, ctx->read_buffer_len);
-                pthread_mutex_unlock(&ctx->buf_mutex);
-                return (ssize_t)to_copy;
-            }
-            if (ctx->closed || ctx->session->closed) {
-                pthread_mutex_unlock(&ctx->buf_mutex);
-                DBG_SCOPE("yamux_read", "stream %u: read on closed stream\n", ctx->stream_id);
-                return -1;
-            }
-            DBG_SCOPE("yamux_read", "stream %u: waiting for data (pos=%zu len=%zu)\n",
-                      ctx->stream_id, ctx->read_buffer_pos, ctx->read_buffer_len);
-            pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
-        }
-    }
-
+    /* Every session (client and server) runs the single reader thread; it
+     * routes frames into per-stream buffers. Reads wait here and never touch
+     * the wire - this is what makes concurrent streams safe in both
+     * directions. */
+    pthread_mutex_lock(&ctx->buf_mutex);
     for (;;) {
-        if (ctx->session->closed || ctx->closed)
-            return -1;
-
-        /* Serve buffered payload first. */
         if (ctx->read_buffer != NULL && ctx->read_buffer_pos < ctx->read_buffer_len) {
-            pthread_mutex_lock(&ctx->buf_mutex);
             size_t avail = ctx->read_buffer_len - ctx->read_buffer_pos;
             size_t to_copy = count < avail ? count : avail;
             memcpy(buf, ctx->read_buffer + ctx->read_buffer_pos, to_copy);
             ctx->read_buffer_pos += to_copy;
+            DBG_SCOPE("yamux_read", "stream %u: served %zu/%zu avail (pos=%zu len=%zu)\n",
+                      ctx->stream_id, to_copy, avail, ctx->read_buffer_pos, ctx->read_buffer_len);
             pthread_mutex_unlock(&ctx->buf_mutex);
             return (ssize_t)to_copy;
         }
-
-        struct YamuxHeader hdr;
-        if (!yamux_read_header(ctx->session, &hdr))
-            return -1;
-
-        DBG_SCOPE("yamux_read", "stream %u: frame type=%d flags=%u len=%u\n",
-                  ctx->stream_id, hdr.type, hdr.flags, hdr.length);
-
-        if (hdr.version != YAMUX_VERSION) {
-            libp2p_v2_logger_error("yamux", "Unsupported yamux version: %d\n", hdr.version);
+        if (ctx->closed || ctx->session->closed) {
+            pthread_mutex_unlock(&ctx->buf_mutex);
+            DBG_SCOPE("yamux_read", "stream %u: read on closed stream\n", ctx->stream_id);
             return -1;
         }
-
-        if (hdr.type == YAMUX_TYPE_PING || hdr.type == YAMUX_TYPE_GO_AWAY) {
-            if (!yamux_handle_control_frame(ctx->session, &hdr))
-                return -1;
-            continue;
-        }
-
-        if (hdr.type == YAMUX_TYPE_WINDOW_UPDATE) {
-            if (hdr.stream_id == ctx->stream_id) {
-                ctx->send_window += hdr.length;
-                if ((hdr.flags & YAMUX_FLAG_ACK) && !ctx->syn_ack_received)
-                    ctx->syn_ack_received = 1;
-            }
-            continue;
-        }
-
-        if (hdr.type != YAMUX_TYPE_DATA) {
-            /* Unknown frame type: discard payload if any and continue. */
-            if (!yamux_discard_payload(ctx->session, hdr.length))
-                return -1;
-            continue;
-        }
-
-        if (hdr.stream_id != ctx->stream_id) {
-            /* Buffer DATA payloads for pending inbound streams so they survive
-             * until the caller accepts the stream. */
-            struct YamuxPendingInbound* pending = ctx->session->pending_inbound;
-            while (pending && pending->stream_id != hdr.stream_id)
-                pending = pending->next;
-            if (pending && hdr.length > 0) {
-                yamux_send_header(ctx->session, YAMUX_TYPE_WINDOW_UPDATE, 0,
-                                  hdr.stream_id, hdr.length);
-                unsigned char* tmp = (unsigned char*)realloc(pending->data,
-                                                             pending->data_len + hdr.length);
-                if (tmp && yamux_read_full(ctx->session->underlying_stream,
-                                           tmp + pending->data_len, hdr.length)) {
-                    pending->data = tmp;
-                    pending->data_len += hdr.length;
-                    libp2p_v2_logger_info("yamux", "stream %u: buffered %u bytes for pending inbound stream %u\n",
-                                          ctx->stream_id, hdr.length, hdr.stream_id);
-                    continue;
-                }
-                if (tmp)
-                    pending->data = tmp;
-            }
-            if (!yamux_discard_payload(ctx->session, hdr.length))
-                return -1;
-            continue;
-        }
-
-        /* DATA frame for this stream. */
-        uint32_t payload_len = hdr.length;
-        int fin = (hdr.flags & YAMUX_FLAG_FIN) != 0;
-
-        if (payload_len == 0) {
-            if (fin) {
-                ctx->closed = 1;
-                return 0;
-            }
-            continue;
-        }
-
-        /* Read the full payload into our stream buffer so later small reads
-         * do not have to parse a new yamux frame header each time. */
-        if (ctx->read_buffer) {
-            free(ctx->read_buffer);
-            ctx->read_buffer = NULL;
-        }
-        ctx->read_buffer = (unsigned char*)malloc(payload_len);
-        if (ctx->read_buffer == NULL)
-            return -1;
-        if (!yamux_read_full(ctx->session->underlying_stream, ctx->read_buffer, payload_len))
-            return -1;
-        ctx->read_buffer_len = payload_len;
-        ctx->read_buffer_pos = 0;
-
-        /* Replenish the receive window so the peer can keep sending. */
-        if (ctx->recv_window >= payload_len) {
-            ctx->recv_window -= payload_len;
-        } else {
-            ctx->recv_window = 0;
-        }
-        uint32_t increment = YAMUX_INITIAL_WINDOW_SIZE - ctx->recv_window;
-        if (increment >= YAMUX_WINDOW_UPDATE_THRESHOLD) {
-            if (yamux_send_header(ctx->session, YAMUX_TYPE_WINDOW_UPDATE, 0, ctx->stream_id, increment))
-                ctx->recv_window += increment;
-        }
-
-        if (fin)
-            ctx->closed = 1;
-
-        size_t to_copy = count < payload_len ? count : payload_len;
-        memcpy(buf, ctx->read_buffer, to_copy);
-        ctx->read_buffer_pos = to_copy;
-        return (ssize_t)to_copy;
+        DBG_SCOPE("yamux_read", "stream %u: waiting for data (pos=%zu len=%zu)\n",
+                  ctx->stream_id, ctx->read_buffer_pos, ctx->read_buffer_len);
+        pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
     }
 }
 
@@ -608,6 +473,13 @@ static void* yamux_server_reader(void* arg) {
             }
             if (hdr.type == YAMUX_TYPE_WINDOW_UPDATE) {
                 existing->send_window += hdr.length;
+                if ((hdr.flags & YAMUX_FLAG_ACK) && !existing->syn_ack_received) {
+                    /* SYN-ACK for a locally opened stream: wake the opener. */
+                    pthread_mutex_lock(&existing->buf_mutex);
+                    existing->syn_ack_received = 1;
+                    pthread_mutex_unlock(&existing->buf_mutex);
+                    pthread_cond_signal(&existing->buf_cond);
+                }
                 continue;
             }
             if (hdr.flags & YAMUX_FLAG_FIN) {
@@ -680,6 +552,11 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     if (session == NULL || session->closed)
         return NULL;
 
+    /* The single reader owns the wire; it catches the SYN-ACK (and any
+     * inbound frames) while we wait on the stream's condition. */
+    if (!yamux_ensure_reader(session))
+        return NULL;
+
     struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)malloc(sizeof(struct YamuxStreamContext));
     if (ctx == NULL)
         return NULL;
@@ -708,115 +585,38 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     stream->write = yamux_stream_write;
     stream->close = yamux_stream_close;
 
+    yamux_session_acquire(session);
+    yamux_register_stream(session, ctx);
+
     /* Open the stream with a SYN-bearing WINDOW_UPDATE, exactly like
      * go-yamux v4.  The initial receive window is implicit, so the
      * delta advertised here is zero. */
     if (!yamux_send_header(session, YAMUX_TYPE_WINDOW_UPDATE,
                            YAMUX_FLAG_SYN, ctx->stream_id, 0)) {
+        yamux_unregister_stream(session, ctx);
+        yamux_session_release(session);
         free(ctx);
         free(stream);
         return NULL;
     }
 
-    /* Wait for the peer's ACK.  go-yamux v4 acknowledges a new stream with
-     * a WINDOW_UPDATE carrying ACK and a zero-length delta. */
-    int ack_seen = 0;
-    while (!ack_seen) {
-        struct YamuxHeader hdr;
-        if (!yamux_read_header(session, &hdr)) {
-            libp2p_v2_logger_error("yamux", "stream %u: timed out waiting for ACK window update\n", ctx->stream_id);
+    /* Wait for the reader to deliver the SYN-ACK. */
+    pthread_mutex_lock(&ctx->buf_mutex);
+    while (!ctx->syn_ack_received) {
+        if (ctx->closed || session->closed || session->reader_stop) {
+            pthread_mutex_unlock(&ctx->buf_mutex);
+            yamux_unregister_stream(session, ctx);
+            yamux_session_release(session);
+            if (ctx->read_buffer)
+                free(ctx->read_buffer);
             free(ctx);
             free(stream);
             return NULL;
         }
-
-        libp2p_v2_logger_info("yamux", "stream %u: open received type=%u flags=0x%x stream_id=%u length=%u\n",
-                              ctx->stream_id, hdr.type, hdr.flags, hdr.stream_id, hdr.length);
-
-        if (hdr.type == YAMUX_TYPE_PING || hdr.type == YAMUX_TYPE_GO_AWAY) {
-            if (!yamux_handle_control_frame(session, &hdr)) {
-                free(ctx);
-                free(stream);
-                return NULL;
-            }
-            continue;
-        }
-
-        if (hdr.type == YAMUX_TYPE_WINDOW_UPDATE && hdr.stream_id == ctx->stream_id) {
-            ctx->send_window += hdr.length;
-            if (hdr.flags & YAMUX_FLAG_ACK)
-                ack_seen = 1;
-            continue;
-        }
-
-        /* Accept inbound SYNs for other streams: acknowledge them and queue
-         * the stream id so libp2p_yamux_stream_accept can return it. */
-        if ((hdr.type == YAMUX_TYPE_WINDOW_UPDATE ||
-             hdr.type == YAMUX_TYPE_DATA) &&
-            (hdr.flags & YAMUX_FLAG_SYN)) {
-            if (!yamux_pending_exists(session, hdr.stream_id)) {
-                yamux_send_header(session, YAMUX_TYPE_WINDOW_UPDATE,
-                                  YAMUX_FLAG_ACK, hdr.stream_id, 0);
-                struct YamuxPendingInbound* pending = yamux_pending_add(session, hdr.stream_id);
-                if (pending && hdr.type == YAMUX_TYPE_DATA && hdr.length > 0) {
-                    unsigned char* tmp = (unsigned char*)realloc(pending->data, hdr.length);
-                    if (tmp && yamux_read_full(session->underlying_stream, tmp, hdr.length)) {
-                        pending->data = tmp;
-                        pending->data_len = hdr.length;
-                        libp2p_v2_logger_info("yamux", "stream %u: buffered %u bytes for inbound DATA+SYN stream %u\n",
-                                              ctx->stream_id, hdr.length, hdr.stream_id);
-                    } else if (tmp) {
-                        pending->data = tmp;
-                    }
-                } else if (pending) {
-                    libp2p_v2_logger_info("yamux", "stream %u: queued inbound SYN for stream %u\n",
-                                          ctx->stream_id, hdr.stream_id);
-                }
-            }
-            continue;
-        }
-
-        /* Buffer DATA payloads for pending inbound streams so they are available
-         * once the caller accepts the stream. */
-        if (hdr.type == YAMUX_TYPE_DATA && yamux_pending_exists(session, hdr.stream_id)) {
-            struct YamuxPendingInbound* pending = session->pending_inbound;
-            while (pending && pending->stream_id != hdr.stream_id)
-                pending = pending->next;
-            if (pending && hdr.length > 0) {
-                unsigned char* tmp = (unsigned char*)realloc(pending->data,
-                                                             pending->data_len + hdr.length);
-                if (tmp) {
-                    pending->data = tmp;
-                    if (yamux_read_full(session->underlying_stream,
-                                        pending->data + pending->data_len, hdr.length)) {
-                        pending->data_len += hdr.length;
-                        libp2p_v2_logger_info("yamux", "stream %u: buffered %u bytes for pending inbound stream %u\n",
-                                              ctx->stream_id, hdr.length, hdr.stream_id);
-                    }
-                } else {
-                    if (!yamux_discard_payload(session, hdr.length)) {
-                        free(ctx);
-                        free(stream);
-                        return NULL;
-                    }
-                }
-            }
-            continue;
-        }
-
-        /* Discard frames for other streams / unexpected types. */
-        if (!yamux_discard_payload(session, hdr.length)) {
-            free(ctx);
-            free(stream);
-            return NULL;
-        }
+        pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
     }
+    pthread_mutex_unlock(&ctx->buf_mutex);
 
-    ctx->syn_ack_received = 1;
-    libp2p_v2_logger_info("yamux", "stream %u: open ACK seen, returning stream %p\n",
-                          ctx->stream_id, (void*)stream);
-    yamux_session_acquire(session);
-    yamux_register_stream(session, ctx);
     return stream;
 }
 
