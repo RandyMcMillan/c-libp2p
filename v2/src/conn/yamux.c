@@ -1,10 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 
 #include "libp2p/conn/yamux.h"
+#include "libp2p/utils/debug.h"
 #include "libp2p/utils/logger.h"
 
 #define YAMUX_VERSION 0
@@ -47,6 +49,9 @@ struct YamuxSession {
     int closed;
     uint32_t ping_seq;
     struct YamuxPendingInbound* pending_inbound;
+    /* Accepted/opened streams owned by callers; the accept loop routes
+     * frames for these instead of discarding them (mini-demux). */
+    struct YamuxStreamContext* streams;
     /* Outstanding-stream refcount: the session struct (and underlying
      * connection) lives until the owner AND every accepted/opened stream
      * have released it. Without this, stream close() after the owner's
@@ -85,10 +90,14 @@ struct YamuxStreamContext {
     uint32_t recv_window;
     int syn_ack_received;
     int closed;
-    /* Buffered payload from a partially-read DATA frame. */
+    /* Buffered payload from a partially-read DATA frame. Guarded by
+     * buf_mutex: the session accept loop appends (mini-demux routing) while
+     * application threads consume. */
+    pthread_mutex_t buf_mutex;
     unsigned char* read_buffer;
     size_t read_buffer_len;
     size_t read_buffer_pos;
+    struct YamuxStreamContext* next;
 };
 
 static int yamux_read_full(struct Libp2pV2Stream* stream, unsigned char* buf, size_t len)
@@ -145,6 +154,81 @@ static struct YamuxPendingInbound* yamux_pending_add(struct YamuxSession* sessio
     node->next = session->pending_inbound;
     session->pending_inbound = node;
     return node;
+}
+
+static struct YamuxStreamContext* yamux_find_stream(struct YamuxSession* session, uint32_t stream_id) {
+    struct YamuxStreamContext* cur = session->streams;
+    while (cur != NULL) {
+        if (cur->stream_id == stream_id)
+            return cur;
+        cur = cur->next;
+    }
+    return NULL;
+}
+
+static void yamux_register_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
+    pthread_mutex_init(&ctx->buf_mutex, NULL);
+    ctx->next = session->streams;
+    session->streams = ctx;
+}
+
+static void yamux_unregister_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
+    struct YamuxStreamContext** cur = &session->streams;
+    while (*cur != NULL) {
+        if (*cur == ctx) {
+            *cur = ctx->next;
+            ctx->next = NULL;
+            pthread_mutex_destroy(&ctx->buf_mutex);
+            return;
+        }
+        cur = &(*cur)->next;
+    }
+}
+
+/* Append an out-of-band DATA payload (seen by the accept loop while looking
+ * for the next SYN) to an already-accepted stream's buffer. */
+static int yamux_route_data_to_stream(struct YamuxSession* session,
+                                      struct YamuxStreamContext* ctx,
+                                      uint32_t length) {
+    /* Grant receive window so the peer can keep sending. */
+    if (!yamux_send_header(session, YAMUX_TYPE_WINDOW_UPDATE, 0, ctx->stream_id, length))
+        return 0;
+    if (length == 0)
+        return 1;
+    unsigned char* payload = (unsigned char*)malloc(length);
+    if (payload == NULL)
+        return 0;
+    if (!yamux_read_full(session->underlying_stream, payload, length)) {
+        free(payload);
+        return 0;
+    }
+    pthread_mutex_lock(&ctx->buf_mutex);
+    size_t old_len = ctx->read_buffer_len - ctx->read_buffer_pos;
+    unsigned char* merged = (unsigned char*)realloc(ctx->read_buffer, old_len + length);
+    if (merged == NULL) {
+        /* fall back: drop the old buffered tail and keep the new payload */
+        free(ctx->read_buffer);
+        merged = (unsigned char*)malloc(length);
+        if (merged == NULL) {
+            pthread_mutex_unlock(&ctx->buf_mutex);
+            free(payload);
+            return 0;
+        }
+        memcpy(merged, payload, length);
+        ctx->read_buffer = merged;
+        ctx->read_buffer_len = length;
+        ctx->read_buffer_pos = 0;
+    } else {
+        if (ctx->read_buffer_pos > 0)
+            memmove(merged, ctx->read_buffer + ctx->read_buffer_pos, old_len);
+        memcpy(merged + old_len, payload, length);
+        ctx->read_buffer = merged;
+        ctx->read_buffer_len = old_len + length;
+        ctx->read_buffer_pos = 0;
+    }
+    pthread_mutex_unlock(&ctx->buf_mutex);
+    free(payload);
+    return 1;
 }
 
 static int yamux_pending_exists(struct YamuxSession* session, uint32_t stream_id)
@@ -235,16 +319,21 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
 
         /* Serve buffered payload first. */
         if (ctx->read_buffer != NULL && ctx->read_buffer_pos < ctx->read_buffer_len) {
+            pthread_mutex_lock(&ctx->buf_mutex);
             size_t avail = ctx->read_buffer_len - ctx->read_buffer_pos;
             size_t to_copy = count < avail ? count : avail;
             memcpy(buf, ctx->read_buffer + ctx->read_buffer_pos, to_copy);
             ctx->read_buffer_pos += to_copy;
+            pthread_mutex_unlock(&ctx->buf_mutex);
             return (ssize_t)to_copy;
         }
 
         struct YamuxHeader hdr;
         if (!yamux_read_header(ctx->session, &hdr))
             return -1;
+
+        DBG_SCOPE("yamux_read", "stream %u: frame type=%d flags=%u len=%u\n",
+                  ctx->stream_id, hdr.type, hdr.flags, hdr.length);
 
         if (hdr.version != YAMUX_VERSION) {
             libp2p_v2_logger_error("yamux", "Unsupported yamux version: %d\n", hdr.version);
@@ -359,6 +448,7 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
             yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
         }
         ctx->closed = 1;
+        yamux_unregister_stream(session, ctx);
         if (ctx->read_buffer)
             free(ctx->read_buffer);
         free(ctx);
@@ -380,6 +470,7 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         session->closed = 0;
         session->ping_seq = 1;
         session->pending_inbound = NULL;
+        session->streams = NULL;
         session->ref_count = 1;
     }
     return session;
@@ -404,6 +495,21 @@ static int yamux_wait_for_syn(struct YamuxSession* session, struct YamuxHeader* 
              syn_hdr->type == YAMUX_TYPE_DATA) &&
             (syn_hdr->flags & YAMUX_FLAG_SYN))
             return 1;
+
+        /* Frames for already-accepted streams: route to the stream's buffer
+         * instead of discarding (the owning thread may be blocked in read). */
+        struct YamuxStreamContext* existing = yamux_find_stream(session, syn_hdr->stream_id);
+        if (existing != NULL) {
+            if (syn_hdr->type == YAMUX_TYPE_DATA) {
+                if (!yamux_route_data_to_stream(session, existing, syn_hdr->length))
+                    return 0;
+                continue;
+            }
+            if (syn_hdr->type == YAMUX_TYPE_WINDOW_UPDATE) {
+                existing->send_window += syn_hdr->length;
+                continue;
+            }
+        }
 
         /* Discard anything else. */
         if (!yamux_discard_payload(session, syn_hdr->length))
@@ -551,6 +657,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     libp2p_v2_logger_info("yamux", "stream %u: open ACK seen, returning stream %p\n",
                           ctx->stream_id, (void*)stream);
     yamux_session_acquire(session);
+    yamux_register_stream(session, ctx);
     return stream;
 }
 
@@ -631,6 +738,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
         return NULL;
     }
     yamux_session_acquire(session);
+    yamux_register_stream(session, ctx);
 
     stream->stream_context = ctx;
     stream->read = yamux_stream_read;
