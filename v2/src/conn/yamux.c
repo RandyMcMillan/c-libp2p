@@ -428,8 +428,8 @@ static void* yamux_server_reader(void* arg) {
             continue;
         }
 
-        DBG_SCOPE("yamux_read", "reader: frame type=%d flags=%u stream=%u len=%u\n",
-                  hdr.type, hdr.flags, hdr.stream_id, hdr.length);
+        DBG_SCOPE("yamux_read", "[tid=%p] reader: frame type=%d flags=%u stream=%u len=%u\n",
+                  (void*)pthread_self(), hdr.type, hdr.flags, hdr.stream_id, hdr.length);
 
         if (hdr.type == YAMUX_TYPE_PING || hdr.type == YAMUX_TYPE_GO_AWAY) {
             if (!yamux_handle_control_frame(session, &hdr))
@@ -526,9 +526,17 @@ static void* yamux_server_reader(void* arg) {
             pthread_mutex_unlock(&session->pending_mutex);
         }
 
-        /* Unknown stream without SYN: discard. */
-        if (!yamux_discard_payload(session, hdr.length))
+        /* Unknown stream: only DATA carries payload bytes after the header.
+         * WINDOW_UPDATE / PING / GO_AWAY / FIN have none — their length
+         * field is a delta or code.  Discarding hdr.length bytes for a
+         * WINDOW_UPDATE on an already-closed stream eats the next real
+         * DATA frame's payload (observed: the client's flow-control
+         * WINDOW_UPDATE(446) after the pushed Identify closed consumed
+         * stream 1's 446-byte identify payload, deadlocking the peer's
+         * protocol read). */
+        if (hdr.type == YAMUX_TYPE_DATA && !yamux_discard_payload(session, hdr.length))
             break;
+        continue;
     }
 
     /* Wake accept and any stream readers so they can observe the end. */
