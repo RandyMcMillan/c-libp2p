@@ -70,6 +70,14 @@ struct YamuxSession {
      * session_free (e.g. dispatch threads holding accepted streams when the
      * peer hangs up) dereferences freed memory. */
     int ref_count;
+    /* Ping completion: the single reader records PING-ACK values here and
+     * signals; libp2p_yamux_session_ping waits (timed) instead of reading
+     * the wire itself — a second reader would race the session reader and
+     * desync the stream (hung test_yamux_v2_ping on loaded CI runners). */
+    pthread_mutex_t ping_mutex;
+    pthread_cond_t ping_cond;
+    uint32_t ping_last_ack;
+    int ping_pending;
 };
 
 static void yamux_session_acquire(struct YamuxSession* session) {
@@ -95,6 +103,8 @@ static void yamux_session_release(struct YamuxSession* session) {
     pthread_mutex_destroy(&session->pending_mutex);
     pthread_cond_destroy(&session->pending_cond);
     pthread_mutex_destroy(&session->write_mutex);
+    pthread_mutex_destroy(&session->ping_mutex);
+    pthread_cond_destroy(&session->ping_cond);
     free(session);
 }
 
@@ -263,8 +273,19 @@ static int yamux_route_data_to_stream(struct YamuxSession* session,
 static int yamux_handle_control_frame(struct YamuxSession* session, const struct YamuxHeader* hdr)
 {
     if (hdr->type == YAMUX_TYPE_PING) {
-        if (hdr->flags & YAMUX_FLAG_ACK)
-            return 1; /* ping response; caller must correlate value */
+        if (hdr->flags & YAMUX_FLAG_ACK) {
+            /* Complete a pending libp2p_yamux_session_ping: record the
+             * value and signal.  (Previously the ACK was swallowed here
+             * while the ping's private read loop raced the session reader
+             * for the wire — on loaded runners the reader won, the ping
+             * never saw its ACK, and the suite hung.) */
+            pthread_mutex_lock(&session->ping_mutex);
+            session->ping_last_ack = hdr->length;
+            session->ping_pending = 0;
+            pthread_mutex_unlock(&session->ping_mutex);
+            pthread_cond_broadcast(&session->ping_cond);
+            return 1;
+        }
         return yamux_send_ping_response(session, hdr->length);
     }
 
@@ -402,6 +423,10 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         pthread_mutex_init(&session->write_mutex, NULL);
         session->streams = NULL;
         session->ref_count = 1;
+        pthread_mutex_init(&session->ping_mutex, NULL);
+        pthread_cond_init(&session->ping_cond, NULL);
+        session->ping_last_ack = 0;
+        session->ping_pending = 0;
     }
     return session;
 }
@@ -754,25 +779,32 @@ int libp2p_yamux_session_ping(struct YamuxSession* session)
     if (session == NULL || session->closed)
         return 0;
 
+    /* The session reader owns the wire; it records PING-ACKs and signals
+     * ping_cond.  We only send the PING and wait (timed, so a lost ACK
+     * fails the test instead of hanging the suite). */
+    if (!yamux_ensure_reader(session))
+        return 0;
+
+    pthread_mutex_lock(&session->ping_mutex);
     uint32_t value = session->ping_seq++;
+    session->ping_pending = 1;
+    pthread_mutex_unlock(&session->ping_mutex);
+
     if (!yamux_send_header(session, YAMUX_TYPE_PING, 0, 0, value))
         return 0;
 
-    for (;;) {
-        struct YamuxHeader hdr;
-        if (!yamux_read_header(session, &hdr))
-            return 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 10;
 
-        if (hdr.type == YAMUX_TYPE_PING && (hdr.flags & YAMUX_FLAG_ACK) && hdr.length == value)
-            return 1;
-
-        if (!yamux_handle_control_frame(session, &hdr))
-            return 0;
-
-        /* Discard non-control payloads. */
-        if (!yamux_discard_payload(session, hdr.length))
-            return 0;
+    pthread_mutex_lock(&session->ping_mutex);
+    while (session->ping_last_ack != value) {
+        if (pthread_cond_timedwait(&session->ping_cond, &session->ping_mutex, &deadline) != 0)
+            break;
     }
+    int ok = (session->ping_last_ack == value);
+    pthread_mutex_unlock(&session->ping_mutex);
+    return ok;
 }
 
 void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
