@@ -12,6 +12,7 @@
 #include "test_multistream.h"
 #include "test_mplex.h"
 #include "test_discovery.h"
+#include "test_relay.h"
 #include "test_conn.h"
 #include "test_record.h"
 #include "test_peer.h"
@@ -111,6 +112,12 @@ int build_test_collection() {
 	add_test("test_discovery_hole_punch_hint", test_discovery_hole_punch_hint,1);
 	add_test("test_mdns_service_new", test_mdns_service_new,1);
 	add_test("test_autonat_encode_dial_response", test_autonat_encode_dial_response,1);
+	add_test("test_relay_hop_reserve_golden", test_relay_hop_reserve_golden,1);
+	add_test("test_relay_hop_reserve_roundtrip", test_relay_hop_reserve_roundtrip,1);
+	add_test("test_relay_hop_connect_roundtrip", test_relay_hop_connect_roundtrip,1);
+	add_test("test_relay_hop_status_reservation_roundtrip", test_relay_hop_status_reservation_roundtrip,1);
+	add_test("test_relay_stop_connect_roundtrip", test_relay_stop_connect_roundtrip,1);
+	add_test("test_relay_stop_status_golden", test_relay_stop_status_golden,1);
 	add_test("test_ephemeral_key_generate", test_ephemeral_key_generate,1);
 	add_test("test_ephemeral_key_sign", test_ephemeral_key_sign,1);
 	add_test("test_dialer_new", test_dialer_new,1);
