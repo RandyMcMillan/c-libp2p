@@ -12,13 +12,17 @@ else
 LFLAGS += -Wl,-rpath,'$$ORIGIN/..'
 endif
 DEPS = crypto/test_base58.h crypto/test_rsa.h test_mbedtls.h
-OBJS = testit.o ../c-protobuf/protobuf.o ../c-protobuf/varint.o ../libp2p.a
+OBJS = testit.o ../c-protobuf/protobuf.o ../c-protobuf/varint.o \
+	../v2/src/conn/yamux.o ../v2/src/conn/multistream.o ../v2/src/conn/noise.o \
+	../v2/src/conn/noise_callbacks.o ../v2/src/conn/connection.o ../v2/src/crypto/verify.o \
+	../v2/src/net/tcp_dial.o ../v2/src/utils/logger.o \
+	../libp2p.a
 
 %.o: %.c $(DEPS)
 	$(CC) -c -o $@ $< $(CFLAGS)
 
 testit_libp2p: $(OBJS) $(DEPS)
-	$(CC) -o $@ $(OBJS) $(LFLAGS) -lp2p -lm -lmultihash -lmultiaddr -lpthread
+	$(CC) -o $@ $(OBJS) $(LFLAGS) -lp2p -lm -lmultihash -lmultiaddr -lpthread -L/opt/homebrew/opt/openssl/lib -lssl -lcrypto
 
 all_others:
 	cd ../crypto; make all;

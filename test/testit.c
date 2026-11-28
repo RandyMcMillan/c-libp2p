@@ -13,6 +13,8 @@
 #include "test_mplex.h"
 #include "test_discovery.h"
 #include "test_relay.h"
+#include "test_yamux_v2_push.h"
+#include "test_yamux_v2_push_noise.h"
 #include "test_conn.h"
 #include "test_record.h"
 #include "test_peer.h"
@@ -118,6 +120,8 @@ int build_test_collection() {
 	add_test("test_relay_hop_status_reservation_roundtrip", test_relay_hop_status_reservation_roundtrip,1);
 	add_test("test_relay_stop_connect_roundtrip", test_relay_stop_connect_roundtrip,1);
 	add_test("test_relay_stop_status_golden", test_relay_stop_status_golden,1);
+	add_test("test_yamux_v2_server_push", test_yamux_v2_server_push,1);
+	add_test("test_yamux_v2_server_push_noise", test_yamux_v2_server_push_noise,1);
 	add_test("test_ephemeral_key_generate", test_ephemeral_key_generate,1);
 	add_test("test_ephemeral_key_sign", test_ephemeral_key_sign,1);
 	add_test("test_dialer_new", test_dialer_new,1);
