@@ -213,7 +213,8 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
             ctx->read_len = 0;
         }
         pthread_mutex_unlock(&ctx->rw_mutex);
-        libp2p_v2_logger_info("noise", "served %zu buffered plaintext bytes (count=%zu)\n", to_copy, count);
+        libp2p_v2_logger_info("noise", "served %zu buffered plaintext bytes (count=%zu avail_before=%zu)\n",
+                              to_copy, count, avail);
         return (ssize_t)to_copy;
     }
     pthread_mutex_unlock(&ctx->rw_mutex);
@@ -274,7 +275,8 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
     }
 
     pthread_mutex_unlock(&ctx->rw_mutex);
-    DBG_SCOPE("noise", "read new frame plaintext_len=%zu served=%zu\n", plaintext_len, to_copy);
+    libp2p_v2_logger_info("noise", "read new frame plaintext_len=%zu served=%zu count=%zu\n",
+                          plaintext_len, to_copy, count);
     return (ssize_t)to_copy;
 }
 
