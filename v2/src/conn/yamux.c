@@ -548,11 +548,19 @@ static int yamux_ensure_reader(struct YamuxSession* session) {
     if (session->reader_started)
         return 1;
     yamux_session_acquire(session); /* keep the session alive for the thread */
+    /* Mark BEFORE creating the thread: a racing second caller (e.g. a
+     * session thread that stream_open's a push and then stream_accept's
+     * inbound streams) must see the flag set and bail out.  Without this
+     * ordering both callers spawn a reader, two threads interleave reads
+     * on the wire, and frame headers get shredded (observed in the daemon
+     * as garbage frames like type=0 stream=446 len=65536 right after a
+     * WINDOW_UPDATE). */
+    session->reader_started = 1;
     if (pthread_create(&session->reader_tid, NULL, yamux_server_reader, session) != 0) {
+        session->reader_started = 0;
         yamux_session_release(session);
         return 0;
     }
-    session->reader_started = 1;
     return 1;
 }
 
