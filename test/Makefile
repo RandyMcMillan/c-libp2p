@@ -15,13 +15,24 @@ endif
 # The v2 objects this test links are compiled against BoringSSL when the
 # environment sets HAS_LSQUIC (CI builds this way), so the TLS libraries
 # must come from the same stack or EVP_AEAD_* references fail to link.
+# The archives may not exist yet when the test builds (CI builds BoringSSL
+# later), so build them on demand.
 ifdef HAS_LSQUIC
-TLS_LIBS = ../../boringssl/build-c-ipfs/libssl.a ../../boringssl/build-c-ipfs/libcrypto.a -lz -lc++
-ifeq ($(shell uname -s),Linux)
-# The suite pulls the v1 SHA1 implementation (mbedtls tests) which
-# collides with BoringSSL's; the archive-link rules tolerate it elsewhere.
-TLS_LIBS += -Wl,--allow-multiple-definition
+BSSL_DIR = ../../boringssl/build-c-ipfs
+TLS_LIBS = $(BSSL_DIR)/libssl.a $(BSSL_DIR)/libcrypto.a -lz
+ifeq ($(shell uname -s),Darwin)
+TLS_LIBS += -lc++ -Wl,-multiply_defined,suppress
+else
+# BoringSSL is built by cmake with the platform compiler; on Linux that
+# links against libstdc++'s C++ ABI.
+TLS_LIBS += -lstdc++ -Wl,--allow-multiple-definition
 endif
+
+$(BSSL_DIR)/libssl.a:
+	cd ../../boringssl && cmake -B build-c-ipfs -S . -DCMAKE_BUILD_TYPE=Release \
+		&& cmake --build build-c-ipfs -j$$(sysctl -n hw.ncpu 2>/dev/null || nproc)
+
+BSSL_REQ = $(BSSL_DIR)/libssl.a
 else
 TLS_LIBS = -L/opt/homebrew/opt/openssl/lib -lssl -lcrypto
 endif
@@ -43,7 +54,7 @@ testit.o: testit.c $(DEPS)
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS)
 
-testit_libp2p: $(OBJS) $(DEPS)
+testit_libp2p: $(OBJS) $(DEPS) $(BSSL_REQ)
 	$(CC) -o $@ $(OBJS) $(LFLAGS) -lp2p -lm -lmultihash -lmultiaddr -lpthread $(TLS_LIBS)
 
 all_others:
