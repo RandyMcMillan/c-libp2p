@@ -413,6 +413,7 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
  * no longer be shredded between competing readers. */
 static void* yamux_server_reader(void* arg) {
     struct YamuxSession* session = (struct YamuxSession*)arg;
+    libp2p_v2_logger_info("yamux", "reader started for session %p\n", (void*)session);
 
     for (;;) {
         if (session->reader_stop)
@@ -540,6 +541,7 @@ static void* yamux_server_reader(void* arg) {
     }
 
     /* Wake accept and any stream readers so they can observe the end. */
+    libp2p_v2_logger_info("yamux", "reader exiting for session %p\n", (void*)session);
     pthread_mutex_lock(&session->pending_mutex);
     session->reader_stop = 1;
     pthread_mutex_unlock(&session->pending_mutex);

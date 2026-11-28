@@ -226,12 +226,16 @@ static ssize_t noise_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
 
     unsigned char frame_header[2];
     ssize_t ret = ctx->raw_stream->read(ctx->raw_stream, frame_header, 2);
-    if (ret != 2)
+    if (ret != 2) {
+        libp2p_v2_logger_error("noise", "stream read: short frame header (%zd)\n", ret);
         return -1;
+    }
 
     uint16_t frame_len = (frame_header[0] << 8) | frame_header[1];
-    if (frame_len > 65535 || frame_len < NOISE_TAGLEN)
+    if (frame_len > 65535 || frame_len < NOISE_TAGLEN) {
+        libp2p_v2_logger_error("noise", "stream read: bad frame length %u\n", (unsigned)frame_len);
         return -1;
+    }
 
     unsigned char* cipher_buf = malloc(frame_len);
     if (!cipher_buf)
