@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = $(INCLUDE) -O0 -std=c11
+CFLAGS = $(INCLUDE) -I../v2/include -O0 -std=c11
 
 ifdef DEBUG
 CFLAGS += -g3
