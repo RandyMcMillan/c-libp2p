@@ -257,6 +257,12 @@ struct Libp2pPeer* libp2p_peerstore_get_or_add_peer_by_id(struct Peerstore* peer
 		temp_peer->id_size = peer_id_size;
 		temp_peer->id = (char*)peer_id;
 		libp2p_peerstore_add_peer(peerstore, temp_peer);
+		/* peer_id is borrowed (const): add_peer deep-copies it into the
+		 * entry, so detach it before freeing the temporary peer.  Freeing
+		 * it here would free the caller's buffer (observed as
+		 * "pointer being freed was not allocated" aborts from the QUIC
+		 * dispatch path, which passes a connection-owned peer id). */
+		temp_peer->id = NULL;
 		libp2p_peer_free(temp_peer);
 		entry = libp2p_peerstore_get_peer_entry(peerstore, peer_id, peer_id_size);
 	}

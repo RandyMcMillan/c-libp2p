@@ -157,7 +157,12 @@ int libp2p_crypto_encoding_base58_encode(const unsigned char* binary_data, size_
 	}
 	
 	if (zcount) {
-		memset(base58, '1', zcount);
+		/* Write the leading-zero digits into the CALLER'S BUFFER (*base58),
+		 * not over the base58 pointer itself.  This only ever triggered for
+		 * multihashes with leading zero bytes — i.e. identity-multihash peer
+		 * IDs (Ed25519, "12D3KooW..." form) — which is why SHA256-only peer
+		 * IDs never hit it. */
+		memset(*base58, '1', zcount);
 	}
 	for (i = zcount; j < (ssize_t)size; ++i, ++j) {
 		(*base58)[i] = b58digits_ordered[buf[j]];

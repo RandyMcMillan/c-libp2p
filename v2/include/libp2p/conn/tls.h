@@ -59,6 +59,15 @@ int libp2p_tls_verify_peer_cert(X509 *cert,
                                 const char *expected_peer_id,
                                 const noise_identity_callbacks_t *callbacks);
 
+/**
+ * Register a callback invoked (on the engine thread) after each successful
+ * peer certificate verification, with the certificate's libp2p peer ID.
+ * QUIC listeners use this to attribute inbound connections to peers.
+ */
+void libp2p_tls_identity_set_peer_verified_callback(struct Libp2pTlsIdentity *identity,
+                                                    void (*cb)(void *ctx, const char *peer_id),
+                                                    void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

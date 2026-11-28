@@ -600,6 +600,57 @@ struct Libp2pV2Stream* libp2p_net_quic_accept_stream(struct Libp2pV2Stream *outb
     return stream;
 }
 
+struct Libp2pV2Stream* libp2p_net_quic_dial_open_stream(struct Libp2pV2Stream *existing_stream)
+{
+    if (!existing_stream)
+        return NULL;
+    struct quic_stream_ctx *existing_sc =
+        (struct quic_stream_ctx *)existing_stream->stream_context;
+    if (!existing_sc || !existing_sc->dial)
+        return NULL;
+    struct quic_dial_ctx *dial = existing_sc->dial;
+    if (!dial->conn)
+        return NULL;
+
+    /* The first outbound stream (from the dial) OWNS the dial context: its
+     * close tears down the connection and engine.  Extra streams must not
+     * own it, and the caller must keep the owning stream alive until the
+     * connection is no longer needed.  The ctx's outbound slot is reused:
+     * callers open one extra stream at a time. */
+    dial->outbound_stream = NULL;
+    dial->outbound_ready = 0;
+    lsquic_conn_make_stream(dial->conn);
+
+    int waited = 0;
+    while (waited < QUIC_DIAL_TIMEOUT_MS) {
+        if (dial->outbound_ready)
+            break;
+        quic_drive_engine(dial, 10);
+        waited += 10;
+    }
+    if (!dial->outbound_ready || !dial->outbound_stream)
+        return NULL;
+
+    struct quic_stream_ctx *sc = (struct quic_stream_ctx *)calloc(1, sizeof(*sc));
+    if (!sc)
+        return NULL;
+    sc->dial = dial;
+    sc->ls_stream = dial->outbound_stream;
+    sc->owns_dial = 0;
+
+    struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
+    if (!stream) {
+        free(sc);
+        return NULL;
+    }
+    stream->stream_context = sc;
+    stream->read = quic_stream_read;
+    stream->write = quic_stream_write;
+    stream->close = quic_stream_close;
+    libp2p_v2_logger_info("quic", "opened additional outbound QUIC stream\n");
+    return stream;
+}
+
 #else /* !HAS_LSQUIC */
 
 #include <stddef.h>
@@ -621,6 +672,12 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
 struct Libp2pV2Stream* libp2p_net_quic_accept_stream(struct Libp2pV2Stream *outbound_stream)
 {
     (void)outbound_stream;
+    return NULL;
+}
+
+struct Libp2pV2Stream* libp2p_net_quic_dial_open_stream(struct Libp2pV2Stream *existing_stream)
+{
+    (void)existing_stream;
     return NULL;
 }
 

@@ -36,9 +36,74 @@ struct Libp2pTlsIdentity {
     X509 *cert;
     void *private_key;
     const noise_identity_callbacks_t *callbacks;
+    /* Invoked on the engine thread after each successful peer certificate
+     * verification with the certificate's libp2p peer ID.  QUIC listeners use
+     * this to attribute connections to peers (identify may omit the public
+     * key when the peer ID is derivable from the TLS certificate). */
+    void (*on_peer_verified)(void *ctx, const char *peer_id);
+    void *on_peer_verified_ctx;
 };
 
-/* Forward declaration: the OpenSSL verify callback uses this. */
+void libp2p_tls_identity_set_peer_verified_callback(struct Libp2pTlsIdentity *identity,
+                                                    void (*cb)(void *ctx, const char *peer_id),
+                                                    void *ctx)
+{
+    if (!identity)
+        return;
+    identity->on_peer_verified = cb;
+    identity->on_peer_verified_ctx = ctx;
+}
+
+/* Forward declaration: the peer-id helper and the OpenSSL verify callback
+ * use this. */
+static int tls_parse_signed_key(const uint8_t *ext_data, size_t ext_len,
+                                const uint8_t **identity_key, size_t *identity_key_len,
+                                const uint8_t **sig, size_t *sig_len);
+
+/* Extract the libp2p peer ID from a certificate's Public Key Extension. */
+static int tls_peer_id_from_cert(X509 *cert,
+                                 const noise_identity_callbacks_t *callbacks,
+                                 char **peer_id_out)
+{
+    if (!cert || !callbacks || !peer_id_out)
+        return 0;
+    *peer_id_out = NULL;
+
+    ASN1_OBJECT *obj = OBJ_txt2obj(LIBP2P_TLS_EXTENSION_OID, 1);
+    if (!obj)
+        return 0;
+    int ext_idx = X509_get_ext_by_OBJ(cert, obj, -1);
+    ASN1_OBJECT_free(obj);
+    if (ext_idx < 0)
+        return 0;
+    X509_EXTENSION *ext = X509_get_ext(cert, ext_idx);
+    if (!ext)
+        return 0;
+    ASN1_OCTET_STRING *ext_value = X509_EXTENSION_get_data(ext);
+    if (!ext_value)
+        return 0;
+
+    const uint8_t *identity_key = NULL;
+    size_t identity_key_len = 0;
+    const uint8_t *sig = NULL;
+    size_t sig_len = 0;
+    if (!tls_parse_signed_key(ASN1_STRING_get0_data(ext_value),
+                              (size_t)ASN1_STRING_length(ext_value),
+                              &identity_key, &identity_key_len,
+                              &sig, &sig_len))
+        return 0;
+
+    struct PublicKey *pub_key = NULL;
+    int ok = libp2p_crypto_public_key_protobuf_decode((unsigned char *)identity_key,
+                                                      identity_key_len, &pub_key);
+    if (ok)
+        ok = libp2p_crypto_public_key_to_peer_id(pub_key, peer_id_out);
+    if (pub_key)
+        libp2p_crypto_public_key_free(pub_key);
+    return ok;
+}
+
+/* Forward declaration: the OpenSSL verify callback is defined below. */
 static int libp2p_tls_openssl_verify_callback(int preverify_ok, X509_STORE_CTX *ctx);
 
 static int tls_identity_ex_data_index(void)
@@ -543,6 +608,13 @@ static int libp2p_tls_openssl_verify_callback(int preverify_ok, X509_STORE_CTX *
     }
     libp2p_v2_logger_info("tls", "openssl verify callback: peer certificate verified\n");
     tls_dbg("openssl verify callback: peer certificate verified\n");
+    if (identity->on_peer_verified) {
+        char *peer_id = NULL;
+        if (tls_peer_id_from_cert(cert, identity->callbacks, &peer_id)) {
+            identity->on_peer_verified(identity->on_peer_verified_ctx, peer_id);
+            free(peer_id);
+        }
+    }
     return 1;
 }
 

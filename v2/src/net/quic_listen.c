@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -30,6 +31,10 @@ struct quic_listen_conn {
     int expecting_outbound;
     int ref_count;
     lsquic_stream_t *stream;
+    /* Peer ID learned from the peer's Identify response (or TLS); owned,
+     * freed with the conn.  Used by the dispatch layer so protocol handlers
+     * (bitswap) can attribute requests to a peer. */
+    char *peer_id;
     struct quic_listen_conn *next;
 };
 
@@ -41,6 +46,22 @@ struct Libp2pQuicListener {
     struct Libp2pTlsIdentity *tls_identity;
     const noise_identity_callbacks_t *callbacks;
     pthread_mutex_t lock;
+    /* Serializes every lsquic_engine_* call.  lsquic engines are not
+     * thread-safe, but stream read/write/close run on the dispatch handler
+     * threads while accept pumps the engine on the listener thread — without
+     * this lock the engine corrupts and the daemon segfaults (observed after
+     * the first successful QUIC ping). */
+    pthread_mutex_t engine_lock;
+    /* FIFO of peer IDs reported by the TLS verify callback for handshakes on
+     * this listener.  Both the callback and on_new_stream run under
+     * engine_lock, so no extra synchronization is needed.  A connection's
+     * first stream pops the oldest entry.  With many concurrent handshakes
+     * the association is approximate (there is no lsquic API to reach the
+     * connection's SSL from a stream callback); one identify per connection
+     * at a time — the libp2p norm — associates correctly. */
+    char **verified_peers;
+    size_t verified_peers_count;
+    size_t verified_peers_cap;
     struct quic_listen_conn *pending;
     int shutting_down;
 };
@@ -56,13 +77,81 @@ static void quic_listen_conn_release(struct quic_listen_conn *conn)
     if (!conn)
         return;
     conn->ref_count--;
-    if (conn->ref_count <= 0)
+    if (conn->ref_count <= 0) {
+        free(conn->peer_id);
         free(conn);
+    }
+}
+
+/* find_ready() unlinks a conn from listener->pending when it hands out a
+ * stream; unless it is linked back, streams arriving later on the same QUIC
+ * connection are never discovered (this is what made the second stream —
+ * e.g. ping after identify — hang forever).  Re-link after each stream
+ * closes, provided the underlying QUIC connection is still alive. */
+static void listener_reinsert_pending(struct Libp2pQuicListener *listener,
+                                      struct quic_listen_conn *conn)
+{
+    if (!listener || !conn || conn->ref_count <= 0)
+        return;
+    pthread_mutex_lock(&listener->lock);
+    struct quic_listen_conn *curr = listener->pending;
+    int present = 0;
+    while (curr) {
+        if (curr == conn) {
+            present = 1;
+            break;
+        }
+        curr = curr->next;
+    }
+    if (!present) {
+        conn->next = listener->pending;
+        listener->pending = conn;
+        conn->ref_count++;
+    }
+    pthread_mutex_unlock(&listener->lock);
 }
 
 static int quic_debug_scope_enabled(void)
 {
     return libp2p_v2_debug_scope_enabled("quic");
+}
+
+/* TLS verify callback (runs on the engine thread, under engine_lock). */
+static void quic_listen_on_peer_verified(void *ctx, const char *peer_id)
+{
+    struct Libp2pQuicListener *listener = (struct Libp2pQuicListener *)ctx;
+    if (!listener || !peer_id)
+        return;
+    if (listener->verified_peers_count >= listener->verified_peers_cap) {
+        size_t new_cap = listener->verified_peers_cap ? listener->verified_peers_cap * 2 : 4;
+        char **new_arr = (char **)realloc(listener->verified_peers, new_cap * sizeof(char *));
+        if (!new_arr)
+            return;
+        listener->verified_peers = new_arr;
+        listener->verified_peers_cap = new_cap;
+    }
+    /* OpenSSL may invoke the verify callback multiple times per handshake
+     * (re-validation); queue each distinct peer ID only once so a duplicate
+     * cannot poison the next connection's association. */
+    for (size_t i = 0; i < listener->verified_peers_count; i++) {
+        if (strcmp(listener->verified_peers[i], peer_id) == 0)
+            return;
+    }
+    listener->verified_peers[listener->verified_peers_count++] = strdup(peer_id);
+    libp2p_v2_logger_info("quic-listen", "verify callback: queued peer id %s (queue depth %zu)\n",
+                          peer_id, listener->verified_peers_count);
+}
+
+/* Pop the oldest verified peer ID (called with engine_lock held). */
+static char *quic_listener_pop_verified_peer(struct Libp2pQuicListener *listener)
+{
+    if (!listener || listener->verified_peers_count == 0)
+        return NULL;
+    char *peer_id = listener->verified_peers[0];
+    memmove(listener->verified_peers, listener->verified_peers + 1,
+            (listener->verified_peers_count - 1) * sizeof(char *));
+    listener->verified_peers_count--;
+    return peer_id;
 }
 
 static void quic_dbg(const char *fmt, ...)
@@ -115,7 +204,8 @@ static int quic_listen_packets_out(void *ctx, const struct lsquic_out_spec *spec
     return total;
 }
 
-static void quic_listener_pump(struct Libp2pQuicListener *listener, int max_wait_ms)
+/* Caller must hold listener->engine_lock. */
+static void quic_listener_pump_locked(struct Libp2pQuicListener *listener, int max_wait_ms)
 {
     fd_set rfds;
     FD_ZERO(&rfds);
@@ -138,6 +228,18 @@ static void quic_listener_pump(struct Libp2pQuicListener *listener, int max_wait
         }
     }
     lsquic_engine_process_conns(listener->engine);
+}
+
+static void quic_listener_pump(struct Libp2pQuicListener *listener, int max_wait_ms)
+{
+    pthread_mutex_lock(&listener->engine_lock);
+    quic_listener_pump_locked(listener, max_wait_ms);
+    pthread_mutex_unlock(&listener->engine_lock);
+    /* The accept loop relocks immediately after each pump; without a yield
+     * an unfair mutex lets that thread win every acquisition and the
+     * dispatch handler threads starve (observed: ping pong took 13.8 s and
+     * could stall indefinitely behind the listener's 10 ms pump cycles). */
+    sched_yield();
 }
 
 static lsquic_conn_ctx_t *quic_listen_on_new_conn(void *stream_if_ctx, lsquic_conn_t *c)
@@ -193,12 +295,31 @@ static void quic_listen_on_hsk_done(lsquic_conn_t *c, enum lsquic_hsk_status s)
 
 static lsquic_stream_ctx_t *quic_listen_on_new_stream(void *stream_if_ctx, lsquic_stream_t *s)
 {
-    (void)stream_if_ctx;
     lsquic_conn_t *conn = lsquic_stream_conn(s);
     lsquic_conn_ctx_t *conn_ctx = lsquic_conn_get_ctx(conn);
     if (!conn_ctx)
         return NULL;
     struct quic_listen_conn *lc = (struct quic_listen_conn *)conn_ctx;
+
+    /* Server-side IETF connections complete the TLS handshake while still a
+     * mini conn (ietf_mini_conn_ci_hsk_done) and are then promoted to a full
+     * conn, which inherits LSCONN_HANDSHAKE_DONE.  The mini conn's hsk_done
+     * never calls the app's on_hsk_done, so quic_listen_on_hsk_done is never
+     * invoked for listeners.  The first stream can only be created after
+     * promotion (lsquic asserts HANDSHAKE_DONE there), so it is a reliable
+     * handshake-complete signal. */
+    if (lc->handshake_status == 0) {
+        lc->handshake_status = 1;
+        /* Claim the peer ID the TLS verify callback recorded for this
+         * handshake.  This callback runs inside lsquic_engine_process_conns,
+         * i.e. with engine_lock held, same as the verify callback. */
+        lc->peer_id = quic_listener_pop_verified_peer(
+            (struct Libp2pQuicListener *)stream_if_ctx);
+        if (lc->peer_id)
+            libp2p_v2_logger_info("quic-listen", "QUIC conn peer id %s (from TLS certificate)\n", lc->peer_id);
+        libp2p_v2_logger_info("quic-listen", "QUIC handshake complete (inferred at first stream)\n");
+        quic_dbg("QUIC handshake complete (inferred at first stream)\n");
+    }
 
     lc->stream = s;
     lc->stream_ready = 1;
@@ -248,12 +369,19 @@ static ssize_t quic_listen_stream_read(struct Libp2pV2Stream *stream, unsigned c
     if (!sc || !sc->ls_stream)
         return -1;
 
+    /* Serialize all engine access (see engine_lock in Libp2pQuicListener).
+     * May block up to QUIC_LISTEN_READ_TIMEOUT_MS while pumping for data. */
+    pthread_mutex_lock(&sc->listener->engine_lock);
+
     lsquic_stream_wantread(sc->ls_stream, 1);
     ssize_t n = lsquic_stream_read(sc->ls_stream, buf, count);
-    if (n > 0)
+    if (n > 0) {
+        pthread_mutex_unlock(&sc->listener->engine_lock);
         return n;
+    }
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error: %s\n", strerror(errno));
+        pthread_mutex_unlock(&sc->listener->engine_lock);
         return -1;
     }
 
@@ -264,15 +392,19 @@ static ssize_t quic_listen_stream_read(struct Libp2pV2Stream *stream, unsigned c
         lsquic_engine_process_conns(listener->engine);
         lsquic_stream_wantread(sc->ls_stream, 1);
         n = lsquic_stream_read(sc->ls_stream, buf, count);
-        if (n > 0)
+        if (n > 0) {
+            pthread_mutex_unlock(&listener->engine_lock);
             return n;
+        }
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error after poll: %s\n", strerror(errno));
+            pthread_mutex_unlock(&listener->engine_lock);
             return -1;
         }
-        quic_listener_pump(listener, 10);
+        quic_listener_pump_locked(listener, 10);
         waited += 10;
     }
+    pthread_mutex_unlock(&listener->engine_lock);
     libp2p_v2_logger_info("quic-listen", "stream read timed out after %d ms\n", QUIC_LISTEN_READ_TIMEOUT_MS);
     return 0;
 }
@@ -283,6 +415,7 @@ static ssize_t quic_listen_stream_write(struct Libp2pV2Stream *stream, const uns
     if (!sc || !sc->ls_stream)
         return -1;
 
+    pthread_mutex_lock(&sc->listener->engine_lock);
     lsquic_stream_wantwrite(sc->ls_stream, 1);
     ssize_t n = lsquic_stream_write(sc->ls_stream, buf, count);
     if (n > 0) {
@@ -292,6 +425,7 @@ static ssize_t quic_listen_stream_write(struct Libp2pV2Stream *stream, const uns
     } else if (n < 0) {
         libp2p_v2_logger_error("quic-listen", "lsquic_stream_write failed: %s\n", strerror(errno));
     }
+    pthread_mutex_unlock(&sc->listener->engine_lock);
     return n;
 }
 
@@ -305,14 +439,26 @@ static void quic_listen_stream_close(struct Libp2pV2Stream *stream)
          * lsquic_engine_process_conns() does not deliver on_read callbacks for
          * a stream that is already closing; keep write interest so the STREAM
          * FIN can be flushed. */
+        int engine_locked = 0;
+        if (sc->listener) {
+            pthread_mutex_lock(&sc->listener->engine_lock);
+            engine_locked = 1;
+        }
         if (sc->ls_stream) {
             lsquic_stream_wantread(sc->ls_stream, 0);
             lsquic_stream_close(sc->ls_stream);
         }
         if (sc->listener && sc->listener->engine)
             lsquic_engine_process_conns(sc->listener->engine);
+        if (engine_locked)
+            pthread_mutex_unlock(&sc->listener->engine_lock);
         if (sc->conn) {
             sc->conn->stream_ready = 0;
+            int quic_conn_alive = (sc->conn->conn != NULL && sc->conn->handshake_status != -1);
+            /* Re-link before dropping our reference: reinsert takes its own
+             * reference, so the conn cannot be freed in between. */
+            if (quic_conn_alive)
+                listener_reinsert_pending(sc->listener, sc->conn);
             quic_listen_conn_release(sc->conn);
         }
         free(sc);
@@ -348,12 +494,16 @@ struct Libp2pQuicListener* libp2p_net_quic_listener_new(const char *ip_address, 
     listener->udp_fd = -1;
     listener->callbacks = callbacks;
     pthread_mutex_init(&listener->lock, NULL);
+    pthread_mutex_init(&listener->engine_lock, NULL);
 
     listener->tls_identity = libp2p_tls_identity_new(private_key, callbacks);
     if (!listener->tls_identity) {
         quic_dbg("failed to create TLS identity\n");
         goto err;
     }
+    libp2p_tls_identity_set_peer_verified_callback(listener->tls_identity,
+                                                   quic_listen_on_peer_verified,
+                                                   listener);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -489,11 +639,17 @@ void libp2p_net_quic_listener_free(struct Libp2pQuicListener *listener)
     if (!listener)
         return;
     listener->shutting_down = 1;
+    pthread_mutex_lock(&listener->engine_lock);
     if (listener->engine)
         lsquic_engine_destroy(listener->engine);
+    pthread_mutex_unlock(&listener->engine_lock);
     if (listener->udp_fd >= 0)
         close(listener->udp_fd);
     libp2p_tls_identity_free(listener->tls_identity);
+    for (size_t i = 0; i < listener->verified_peers_count; i++)
+        free(listener->verified_peers[i]);
+    free(listener->verified_peers);
+    pthread_mutex_destroy(&listener->engine_lock);
     pthread_mutex_destroy(&listener->lock);
     free(listener);
 }
@@ -524,15 +680,17 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
     }
 
     lsquic_conn_make_stream(lc->conn);
+    pthread_mutex_lock(&listener->engine_lock);
     lsquic_engine_process_conns(listener->engine);
 
     int waited = 0;
     while (waited < QUIC_LISTEN_ACCEPT_TIMEOUT_MS) {
         if (lc->stream_ready && lc->stream)
             break;
-        quic_listener_pump(listener, 10);
+        quic_listener_pump_locked(listener, 10);
         waited += 10;
     }
+    pthread_mutex_unlock(&listener->engine_lock);
 
     if (!lc->stream_ready || !lc->stream) {
         quic_dbg("timed out waiting for outbound QUIC stream\n");
@@ -558,6 +716,67 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
 
     quic_dbg("opened outbound QUIC stream on accepted connection\n");
     return stream;
+}
+
+void libp2p_net_quic_conn_set_peer_id(struct Libp2pV2Stream *stream, const char *peer_id)
+{
+    if (!stream || !peer_id)
+        return;
+    struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
+    if (!sc || !sc->conn)
+        return;
+    char *copy = strdup(peer_id);
+    if (!copy)
+        return;
+    free(sc->conn->peer_id);
+    sc->conn->peer_id = copy;
+    libp2p_v2_logger_info("quic-listen", "QUIC conn peer id set to %s\n", copy);
+}
+
+const char* libp2p_net_quic_conn_peer_id(struct Libp2pV2Stream *stream)
+{
+    if (!stream)
+        return NULL;
+    struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
+    if (!sc || !sc->conn)
+        return NULL;
+    return sc->conn->peer_id;
+}
+
+/* Format the remote address of the connection backing this stream as a
+ * multiaddr ("/ip4/<ip>/udp/<port>/quic-v1" or the ip6 form).  Returns the
+ * written length (excluding NUL) or -1 on error/overflow.  The caller must
+ * hold a reference on the stream (i.e. call before close()). */
+int libp2p_net_quic_conn_remote_multiaddr(struct Libp2pV2Stream *stream,
+                                          char *buf, size_t buflen)
+{
+    if (!stream || !buf || buflen == 0)
+        return -1;
+    struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
+    if (!sc || !sc->conn || !sc->conn->conn)
+        return -1;
+    const struct sockaddr *local = NULL, *peer = NULL;
+    if (lsquic_conn_get_sockaddr(sc->conn->conn, &local, &peer) != 0 || !peer)
+        return -1;
+    char ip[INET6_ADDRSTRLEN];
+    unsigned port = 0;
+    if (peer->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)peer;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip)))
+            return -1;
+        port = ntohs(sin->sin_port);
+        int n = snprintf(buf, buflen, "/ip4/%s/udp/%u/quic-v1", ip, port);
+        return (n > 0 && (size_t)n < buflen) ? n : -1;
+    }
+    if (peer->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)peer;
+        if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip)))
+            return -1;
+        port = ntohs(sin6->sin6_port);
+        int n = snprintf(buf, buflen, "/ip6/%s/udp/%u/quic-v1", ip, port);
+        return (n > 0 && (size_t)n < buflen) ? n : -1;
+    }
+    return -1;
 }
 
 #else /* !HAS_LSQUIC */
@@ -591,6 +810,27 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
 {
     (void)accepted_stream;
     return NULL;
+}
+
+void libp2p_net_quic_conn_set_peer_id(struct Libp2pV2Stream *stream, const char *peer_id)
+{
+    (void)stream;
+    (void)peer_id;
+}
+
+const char* libp2p_net_quic_conn_peer_id(struct Libp2pV2Stream *stream)
+{
+    (void)stream;
+    return NULL;
+}
+
+int libp2p_net_quic_conn_remote_multiaddr(struct Libp2pV2Stream *stream,
+                                          char *buf, size_t buflen)
+{
+    (void)stream;
+    (void)buf;
+    (void)buflen;
+    return -1;
 }
 
 #endif /* HAS_LSQUIC */

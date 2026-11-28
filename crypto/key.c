@@ -4,6 +4,9 @@
 #include "libp2p/crypto/key.h"
 #include "libp2p/crypto/sha256.h"
 #include "libp2p/crypto/peerutils.h"
+#include "libp2p/crypto/encoding/base58.h"
+#include "mh/multihash.h"
+#include "mh/hashes.h"
 #include "protobuf.h"
 
 /**
@@ -219,28 +222,55 @@ exit:
  */
 int libp2p_crypto_public_key_to_peer_id(struct PublicKey* public_key, char** peer_id) {
 
-	/**
-	 * Converting to a peer id involves protobufing the struct PublicKey, SHA256 it, turn it into a MultiHash and base58 it
-	 */
+	/* Peer IDs are a base58-encoded multihash of the protobuf public key.
+	 * Per the libp2p peer-id spec, keys whose protobuf encoding fits in one
+	 * multihash digest (<= 42 bytes, e.g. Ed25519) use the identity hash so
+	 * the key is recoverable from the ID ("12D3KooW..." form); larger keys
+	 * (e.g. RSA) use SHA2-256 ("Qm..." form).  The previous implementation
+	 * always used SHA2-256, producing wrong IDs for Ed25519 peers. */
 	size_t protobuf_len = libp2p_crypto_public_key_protobuf_encode_size(public_key);
 	unsigned char protobuf[protobuf_len];
 
 	libp2p_crypto_public_key_protobuf_encode(public_key, protobuf, protobuf_len, &protobuf_len);
 
-	unsigned char hashed[32];
-	//libp2p_crypto_hashing_sha256(public_key->data, public_key->data_size, hashed);
-	libp2p_crypto_hashing_sha256(protobuf, protobuf_len, hashed);
-	size_t final_id_size = 100;
-	unsigned char final_id[final_id_size];
-	memset(final_id, 0, final_id_size);
-	// turn it into a multihash and base58 it
-	if (!PrettyID(final_id, &final_id_size, hashed, 32))
+	unsigned char mhbuf[protobuf_len + 8];
+	int mhlen;
+	if (protobuf_len <= 42) {
+		mhlen = mh_new_length(MH_H_IDENTITY, protobuf_len);
+		if (mhlen < 0 || mh_new(mhbuf, MH_H_IDENTITY, protobuf, protobuf_len) != 0)
+			return 0;
+	} else {
+		unsigned char hashed[32];
+		libp2p_crypto_hashing_sha256(protobuf, protobuf_len, hashed);
+		mhlen = mh_new_length(MH_H_SHA2_256, 32);
+		if (mhlen < 0 || mh_new(mhbuf, MH_H_SHA2_256, hashed, 32) != 0)
+			return 0;
+	}
+
+	/* The encoder writes into a caller-provided buffer whose capacity is
+	 * passed in *id_cap; on overflow it returns 0 and sets *id_cap to the
+	 * required size.  PrettyID relies on this two-pass contract too. */
+	size_t id_cap = 100;
+	unsigned char stack_id[100];
+	unsigned char *id_buf = stack_id;
+	if (libp2p_crypto_encoding_base58_encode(mhbuf, (size_t)mhlen, &id_buf, &id_cap) == 0) {
+		id_buf = (unsigned char*)malloc(id_cap);
+		if (id_buf == NULL)
+			return 0;
+		if (libp2p_crypto_encoding_base58_encode(mhbuf, (size_t)mhlen, &id_buf, &id_cap) == 0) {
+			free(id_buf);
+			return 0;
+		}
+	}
+	*peer_id = (char*)malloc(id_cap);
+	if (*peer_id == NULL) {
+		if (id_buf != stack_id)
+			free(id_buf);
 		return 0;
-	*peer_id = (char*)malloc(final_id_size + 1);
-	if (*peer_id == NULL)
-		return 0;
-	memset(*peer_id, 0, final_id_size + 1);
-	memcpy(*peer_id, final_id, final_id_size);
+	}
+	memcpy(*peer_id, id_buf, id_cap);
+	if (id_buf != stack_id)
+		free(id_buf);
 	return 1;
 }
 

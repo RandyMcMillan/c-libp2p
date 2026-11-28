@@ -34,6 +34,14 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
 struct Libp2pV2Stream* libp2p_net_quic_accept_stream(struct Libp2pV2Stream *outbound_stream);
 
 /**
+ * Open an additional locally-initiated stream on the connection of an
+ * existing dial stream.  The returned stream does NOT own the dial context:
+ * the original dial stream keeps ownership, so keep it alive until the
+ * connection is no longer needed (its close tears down connection + engine).
+ */
+struct Libp2pV2Stream* libp2p_net_quic_dial_open_stream(struct Libp2pV2Stream *existing_stream);
+
+/**
  * Opaque QUIC server listener.  Created by libp2p_net_quic_listener_new()
  * and destroyed by libp2p_net_quic_listener_free().
  */
@@ -75,6 +83,29 @@ void libp2p_net_quic_listener_free(struct Libp2pQuicListener *listener);
  * @return A new outbound Libp2pV2Stream, or NULL on error/timeout.
  */
 struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *accepted_stream);
+
+/**
+ * Associate a peer ID with the QUIC connection backing a listener-accepted
+ * stream (e.g. learned from the peer's Identify response).  Call before
+ * dispatching protocol streams so handlers can attribute traffic.
+ */
+void libp2p_net_quic_conn_set_peer_id(struct Libp2pV2Stream *stream, const char *peer_id);
+
+/**
+ * Return the peer ID previously set with libp2p_net_quic_conn_set_peer_id()
+ * for the connection backing this stream, or NULL if unknown.  The pointer
+ * is owned by the connection and must not be freed by the caller.
+ */
+const char* libp2p_net_quic_conn_peer_id(struct Libp2pV2Stream *stream);
+
+/**
+ * Format the remote address of the connection backing this stream as a
+ * multiaddr ("/ip4/<ip>/udp/<port>/quic-v1" or the ip6 form).  Returns the
+ * written length (excluding NUL) or -1 on error/overflow.  Call before
+ * closing the stream.
+ */
+int libp2p_net_quic_conn_remote_multiaddr(struct Libp2pV2Stream *stream,
+                                          char *buf, size_t buflen);
 
 #ifdef __cplusplus
 }
