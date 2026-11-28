@@ -29,8 +29,14 @@ TLS_LIBS += -lstdc++ -Wl,--allow-multiple-definition
 endif
 
 $(BSSL_DIR)/libssl.a:
-	cd ../../boringssl && cmake -B build-c-ipfs -S . -DCMAKE_BUILD_TYPE=Release \
-		&& cmake --build build-c-ipfs -j$$(sysctl -n hw.ncpu 2>/dev/null || nproc)
+	cd ../../boringssl && \
+	  BORINGSSL_CXX_FLAGS=""; \
+	  if [ "$$(uname -s)" = "Linux" ]; then \
+	      BORINGSSL_CXX_FLAGS="-Wno-stringop-overflow"; \
+	  fi; \
+	  cmake -B build-c-ipfs -S . -DCMAKE_BUILD_TYPE=Release \
+	      -DCMAKE_CXX_FLAGS="$$BORINGSSL_CXX_FLAGS" \
+	      && cmake --build build-c-ipfs -j$$(sysctl -n hw.ncpu 2>/dev/null || nproc)
 
 BSSL_REQ = $(BSSL_DIR)/libssl.a
 else
