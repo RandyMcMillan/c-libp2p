@@ -439,7 +439,13 @@ static void* yamux_server_reader(void* arg) {
 
         /* A new stream is opened with SYN, which may be carried on either a
          * WINDOW_UPDATE or a DATA frame. Queue it for accept; buffer any
-         * DATA+SYN payload so accept can attach it to the new stream. */
+         * DATA+SYN payload so accept can attach it to the new stream.
+         * Per go-yamux v4, the recipient immediately acknowledges the open
+         * with a WINDOW_UPDATE bearing ACK (delta zero — the initial window
+         * is implicit).  Without this ACK the opener's SYN-ACK wait
+         * deadlocks whenever the peer is not go-libp2p (e.g. our own
+         * stack): observed as libp2p_yamux_stream_open blocking forever
+         * when a listener pushes a stream. */
         if ((hdr.type == YAMUX_TYPE_WINDOW_UPDATE || hdr.type == YAMUX_TYPE_DATA) &&
             (hdr.flags & YAMUX_FLAG_SYN)) {
             pthread_mutex_lock(&session->pending_mutex);
@@ -455,6 +461,8 @@ static void* yamux_server_reader(void* arg) {
             }
             pthread_mutex_unlock(&session->pending_mutex);
             pthread_cond_signal(&session->pending_cond);
+            yamux_send_header(session, YAMUX_TYPE_WINDOW_UPDATE,
+                              YAMUX_FLAG_ACK, hdr.stream_id, 0);
             continue;
         }
 
