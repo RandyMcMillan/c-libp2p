@@ -43,6 +43,7 @@ compile: prepare
 	$(foreach dir,$(COMPONENTS), $(MAKE) -C $(dir) all ;)
 
 test: link
+	cd v2 && $(MAKE) all
 	make -C test all;
 
 rebuild: clean all
