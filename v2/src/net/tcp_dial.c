@@ -33,6 +33,7 @@ static ssize_t tcp_stream_write(struct Libp2pV2Stream* stream, const unsigned ch
         if (ret < 0) {
             if (errno == EINTR)
                 continue;
+            libp2p_v2_logger_error("tcp", "fd %d send failed: %s\n", ctx->fd, strerror(errno));
             return -1;
         }
         total += ret;

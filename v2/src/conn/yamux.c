@@ -709,12 +709,30 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
     yamux_session_acquire(session);
     yamux_register_stream(session, ctx);
 
-    /* Now pop the pending entry and merge any early data the reader buffered
-     * (under buf_mutex: the reader may be routing into the ctx already). */
+    /* Now pop THE PENDING ENTRY FOR stream_id (not blindly the head: the
+     * reader PREPENDS new SYNs, so between the peek above and this pop a
+     * newer entry may have become the head — popping the head would detach
+     * the wrong entry, orphan this stream's buffered data, and corrupt the
+     * list; observed as ghost stream ctxs (3/4) and a session thread stuck
+     * reading a protocol that was buffered on the orphaned entry). */
     pthread_mutex_lock(&session->pending_mutex);
-    struct YamuxPendingInbound* accepted_pending = session->pending_inbound;
-    session->pending_inbound = accepted_pending->next;
+    struct YamuxPendingInbound** pp = &session->pending_inbound;
+    while (*pp != NULL && (*pp)->stream_id != stream_id)
+        pp = &(*pp)->next;
+    struct YamuxPendingInbound* accepted_pending = *pp;
+    if (accepted_pending != NULL)
+        *pp = accepted_pending->next;
     pthread_mutex_unlock(&session->pending_mutex);
+
+    if (accepted_pending == NULL) {
+        /* Entry vanished between peek and pop (should not happen: entries
+         * are only removed here).  Unwind rather than proceed with no
+         * stream state. */
+        yamux_unregister_stream(session, ctx);
+        yamux_session_release(session);
+        free(ctx);
+        return NULL;
+    }
 
     libp2p_v2_logger_info("yamux", "accept returning queued inbound stream %u\n", stream_id);
 
