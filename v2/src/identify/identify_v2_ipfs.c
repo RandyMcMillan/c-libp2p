@@ -51,13 +51,19 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
         }
     }
 
-    /* Application protocols we serve inbound (announced via Identify). */
+    /* Application protocols we serve inbound (announced via Identify).
+     * Relay hop/stop and AutoNAT are listed so peers discover the services
+     * (kubo's AutoNAT client only probes servers advertised here, and its
+     * relay client learns hop support the same way). */
     static const char* served_protocols[] = {
         "/ipfs/id/1.0.0",
         "/ipfs/id/push/1.0.0",
         "/ipfs/ping/1.0.0",
         "/ipfs/kad/1.0.0",
         "/ipfs/bitswap/1.2.0",
+        "/libp2p/circuit/relay/0.2.0/hop",
+        "/libp2p/circuit/relay/0.2.0/stop",
+        "/libp2p/autonat/1.0.0",
     };
     v2_ps->protocols_count = sizeof(served_protocols) / sizeof(served_protocols[0]);
     v2_ps->protocols = (char**)calloc(v2_ps->protocols_count, sizeof(char*));
