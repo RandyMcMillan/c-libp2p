@@ -242,6 +242,16 @@ static int yamux_route_data_to_stream(struct YamuxSession* session,
     }
     pthread_mutex_lock(&ctx->buf_mutex);
     size_t old_len = ctx->read_buffer_len - ctx->read_buffer_pos;
+    /* Compact the unread tail BEFORE realloc: realloc may move (or, for
+     * large mmap'd blocks, unmap) the old buffer, and shrinking it to
+     * old_len + length truncates the tail whenever read_buffer_pos > length
+     * (observed: SIGSEGV in test_yamux_v2_window_update). */
+    if (ctx->read_buffer != NULL && ctx->read_buffer_pos > 0 && old_len > 0)
+        memmove(ctx->read_buffer, ctx->read_buffer + ctx->read_buffer_pos, old_len);
+    ctx->read_buffer_len = old_len;
+    ctx->read_buffer_pos = 0;
+    DBG_SCOPE("yamux_read", "stream %u: route %u bytes onto %zu unread\n",
+              ctx->stream_id, length, old_len);
     unsigned char* merged = (unsigned char*)realloc(ctx->read_buffer, old_len + length);
     if (merged == NULL) {
         /* fall back: drop the old buffered tail and keep the new payload */
@@ -257,12 +267,9 @@ static int yamux_route_data_to_stream(struct YamuxSession* session,
         ctx->read_buffer_len = length;
         ctx->read_buffer_pos = 0;
     } else {
-        if (ctx->read_buffer_pos > 0)
-            memmove(merged, ctx->read_buffer + ctx->read_buffer_pos, old_len);
         memcpy(merged + old_len, payload, length);
         ctx->read_buffer = merged;
         ctx->read_buffer_len = old_len + length;
-        ctx->read_buffer_pos = 0;
     }
     pthread_mutex_unlock(&ctx->buf_mutex);
     free(payload);
@@ -745,15 +752,17 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
             ctx->read_buffer_pos = 0;
             accepted_pending->data = NULL;
         } else {
+            /* Compact before realloc (see yamux_route_data_to_stream). */
+            if (ctx->read_buffer_pos > 0 && old_remaining > 0)
+                memmove(ctx->read_buffer, ctx->read_buffer + ctx->read_buffer_pos, old_remaining);
+            ctx->read_buffer_len = old_remaining;
+            ctx->read_buffer_pos = 0;
             unsigned char* merged = (unsigned char*)realloc(
                 ctx->read_buffer, old_remaining + accepted_pending->data_len);
             if (merged != NULL) {
-                if (ctx->read_buffer_pos > 0)
-                    memmove(merged, ctx->read_buffer + ctx->read_buffer_pos, old_remaining);
                 memcpy(merged + old_remaining, accepted_pending->data, accepted_pending->data_len);
                 ctx->read_buffer = merged;
                 ctx->read_buffer_len = old_remaining + accepted_pending->data_len;
-                ctx->read_buffer_pos = 0;
             }
         }
         pthread_mutex_unlock(&ctx->buf_mutex);
