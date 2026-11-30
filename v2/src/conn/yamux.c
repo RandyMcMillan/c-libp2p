@@ -117,6 +117,11 @@ struct YamuxStreamContext {
     uint32_t recv_window;
     int syn_ack_received;
     int closed;
+    /* Set once WE have sent FIN (or the peer RST the stream). Kept separate
+     * from `closed` so a peer-FIN (which sets closed to EOF blocked readers)
+     * does not suppress our own FIN on close — js-yamux keeps a stream
+     * half-open until BOTH sides FIN. */
+    int fin_sent;
     /* Buffered payload from a partially-read DATA frame. Guarded by
      * buf_mutex; buf_cond signals arriving payload (reader -> stream read). */
     pthread_mutex_t buf_mutex;
@@ -399,7 +404,10 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
     if (stream->stream_context != NULL) {
         struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
         struct YamuxSession* session = ctx->session;
-        if (!ctx->closed && !session->closed && session->underlying_stream != NULL) {
+        /* Send our FIN unless we already did (or the peer RST the stream) —
+         * even when ctx->closed is set from the peer's FIN: a yamux stream
+         * only fully closes once BOTH sides have sent FIN. */
+        if (!ctx->fin_sent && !session->closed && session->underlying_stream != NULL) {
             yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
         }
         ctx->closed = 1;
@@ -523,6 +531,32 @@ static void* yamux_server_reader(void* arg) {
                     pthread_mutex_unlock(&existing->buf_mutex);
                     pthread_cond_signal(&existing->buf_cond);
                 }
+                /* js-yamux closes streams with FIN on a WINDOW_UPDATE frame
+                 * (go-yamux uses an empty DATA+FIN instead). Honor FIN/RST
+                 * here too or the stream never closes: blocked readers never
+                 * see EOF and the peer keeps the stream half-open — observed
+                 * as @libp2p/ping's next interval ping aborting the whole
+                 * connection with TooManyOutboundProtocolStreamsError. */
+                if (hdr.flags & YAMUX_FLAG_RST) {
+                    pthread_mutex_lock(&existing->buf_mutex);
+                    existing->closed = 1;
+                    existing->fin_sent = 1;
+                    pthread_mutex_unlock(&existing->buf_mutex);
+                    pthread_cond_signal(&existing->buf_cond);
+                } else if (hdr.flags & YAMUX_FLAG_FIN) {
+                    pthread_mutex_lock(&existing->buf_mutex);
+                    existing->closed = 1;
+                    pthread_mutex_unlock(&existing->buf_mutex);
+                    pthread_cond_signal(&existing->buf_cond);
+                }
+                continue;
+            }
+            if (hdr.flags & YAMUX_FLAG_RST) {
+                pthread_mutex_lock(&existing->buf_mutex);
+                existing->closed = 1;
+                existing->fin_sent = 1;
+                pthread_mutex_unlock(&existing->buf_mutex);
+                pthread_cond_signal(&existing->buf_cond);
                 continue;
             }
             if (hdr.flags & YAMUX_FLAG_FIN) {
@@ -630,6 +664,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     ctx->recv_window = YAMUX_INITIAL_WINDOW_SIZE;
     ctx->syn_ack_received = 0;
     ctx->closed = 0;
+    ctx->fin_sent = 0;
     ctx->read_buffer = NULL;
     ctx->read_buffer_len = 0;
     ctx->read_buffer_pos = 0;
@@ -723,6 +758,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
     ctx->recv_window = YAMUX_INITIAL_WINDOW_SIZE;
     ctx->syn_ack_received = 1;
     ctx->closed = 0;
+    ctx->fin_sent = 0;
     ctx->read_buffer = NULL;
     ctx->read_buffer_len = 0;
     ctx->read_buffer_pos = 0;
