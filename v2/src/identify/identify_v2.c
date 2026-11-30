@@ -142,6 +142,17 @@ int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2
         }
     }
 
+    /* Field 4: observedAddr (bytes, binary multiaddr) — the address we observe
+     * the peer at. Lets a NAT'd peer learn its public address (and is what DCUtR
+     * uses to know what to dial). */
+    if (peerstore->observed_addr && peerstore->observed_addr_len > 0) {
+        if (!protobuf_encode_length_delimited(4, WIRETYPE_LENGTH_DELIMITED,
+                                              peerstore->observed_addr, peerstore->observed_addr_len,
+                                              buf + written, sizeof(buf) - written, &bytes))
+            return 0;
+        written += bytes;
+    }
+
     /* go-libp2p sends Identify as a length-delimited (msgio) protobuf. */
     unsigned char len_buf[16];
     size_t len_bytes = 0;

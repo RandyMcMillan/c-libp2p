@@ -22,6 +22,8 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
                                         const unsigned char* public_key_der,
                                         size_t public_key_len,
                                         char** listen_addrs,
-                                        size_t listen_addrs_count);
+                                        size_t listen_addrs_count,
+                                        const unsigned char* observed_addr,
+                                        size_t observed_addr_len);
 
 #endif

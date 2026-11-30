@@ -11,13 +11,25 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
                                         const unsigned char* public_key_der,
                                         size_t public_key_len,
                                         char** listen_addrs,
-                                        size_t listen_addrs_count) {
+                                        size_t listen_addrs_count,
+                                        const unsigned char* observed_addr,
+                                        size_t observed_addr_len) {
     if (!stream)
         return 0;
 
     struct Libp2pV2Peerstore* v2_ps = libp2p_v2_peerstore_new(peer_id);
     if (!v2_ps)
         return 0;
+
+    /* Observed address (field 4): the binary multiaddr we see the peer at.
+     * Lets a NAT'd peer learn its public address (and what DCUtR dials). */
+    if (observed_addr && observed_addr_len > 0) {
+        v2_ps->observed_addr = (char*)malloc(observed_addr_len);
+        if (v2_ps->observed_addr) {
+            memcpy(v2_ps->observed_addr, observed_addr, observed_addr_len);
+            v2_ps->observed_addr_len = observed_addr_len;
+        }
+    }
 
     /* Public key (protobuf-encoded RSA) */
     if (public_key_der && public_key_len > 0) {
