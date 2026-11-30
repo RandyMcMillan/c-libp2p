@@ -12,7 +12,7 @@
  * prefixes the 2-byte body length. */
 int test_relay_hop_reserve_golden(void) {
     uint8_t buf[64];
-    size_t n = relay_encode_hop_reserve(buf, sizeof(buf));
+    size_t n = relay_encode_hop_reserve_frame(buf, sizeof(buf));
     if (n != 3)
         return 0;
     uint8_t expected[] = { 0x02, 0x08, 0x00 };
@@ -21,7 +21,7 @@ int test_relay_hop_reserve_golden(void) {
 
 int test_relay_hop_reserve_roundtrip(void) {
     uint8_t buf[64];
-    size_t n = relay_encode_hop_reserve(buf, sizeof(buf));
+    size_t n = relay_encode_hop_reserve_frame(buf, sizeof(buf));
     if (n < 2)
         return 0;
     /* strip the varint frame prefix */
@@ -35,7 +35,7 @@ int test_relay_hop_reserve_roundtrip(void) {
 int test_relay_hop_connect_roundtrip(void) {
     const char *dst = "12D3KooWHnrGURZT9SEhH8jkkNsrpQpvrhZBqo22cAbrtebRhWeT";
     uint8_t buf[256];
-    size_t n = relay_encode_hop_connect((const uint8_t *)dst, strlen(dst), buf, sizeof(buf));
+    size_t n = relay_encode_hop_connect_frame((const uint8_t *)dst, strlen(dst), buf, sizeof(buf));
     if (n == 0)
         return 0;
     /* decode frame: read varint prefix */
@@ -68,7 +68,7 @@ int test_relay_hop_status_reservation_roundtrip(void) {
     res.addr_count = 1;
 
     uint8_t buf[512];
-    size_t n = relay_encode_hop_status(RELAY_STATUS_OK, &res, buf, sizeof(buf));
+    size_t n = relay_encode_hop_status_frame(RELAY_STATUS_OK, &res, buf, sizeof(buf));
     if (n == 0)
         return 0;
     uint64_t body_len = 0;
@@ -94,7 +94,7 @@ int test_relay_hop_status_reservation_roundtrip(void) {
 int test_relay_stop_connect_roundtrip(void) {
     const char *src = "12D3KooWNu3bMsDbFoWTWboAfBTmT81ENz1NrB8b9CKyw1Xs2RVk";
     uint8_t buf[256];
-    size_t n = relay_encode_stop_connect((const uint8_t *)src, strlen(src), buf, sizeof(buf));
+    size_t n = relay_encode_stop_connect_frame((const uint8_t *)src, strlen(src), buf, sizeof(buf));
     if (n == 0)
         return 0;
     uint64_t body_len = 0;
@@ -116,7 +116,7 @@ int test_relay_stop_connect_roundtrip(void) {
 
 int test_relay_stop_status_golden(void) {
     uint8_t buf[64];
-    size_t n = relay_encode_stop_status(RELAY_STATUS_OK, buf, sizeof(buf));
+    size_t n = relay_encode_stop_status_frame(RELAY_STATUS_OK, buf, sizeof(buf));
     /* StopMessage{type:STATUS=1, status:OK=100} -> {0x08,0x01,0x20,0x64}
      * framed with a 4-byte length varint. */
     if (n != 5)

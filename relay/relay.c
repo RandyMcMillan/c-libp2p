@@ -381,20 +381,31 @@ int relay_decode_stop(const uint8_t *buf, size_t buf_len, struct relay_stop_mess
 
 /* ------------------------------------------------------------------ */
 /* Framed (varint-delimited) variants + convenience builders           */
+/*                                                                     */
+/* Naming mirrors the autonat codec: a BARE name returns the bare       */
+/* message body (no varint frame) for streams that add msgio framing    */
+/* themselves (e.g. the v2 dispatch adapter); the *_frame variant       */
+/* returns the varint-length-delimited frame for RAW streams.  Picking  */
+/* the wrong one double-frames or under-frames the message.             */
 /* ------------------------------------------------------------------ */
 
-size_t relay_encode_hop_frame(const struct relay_hop_message *msg, uint8_t *out, size_t out_cap) {
-    if (!msg || !out || out_cap < 2)
-        return 0;
-    uint8_t body[768];
-    size_t body_len = relay_encode_hop(msg, body, sizeof(body));
-    if (body_len == 0)
+/* Prepend a msgio varint length to an already-encoded body. */
+static size_t frame_body(const uint8_t *body, size_t body_len, uint8_t *out, size_t out_cap) {
+    if (!body || body_len == 0 || !out)
         return 0;
     size_t prefix = uvarint_encode(body_len, out);
     if (prefix + body_len > out_cap)
         return 0;
     memcpy(out + prefix, body, body_len);
     return prefix + body_len;
+}
+
+size_t relay_encode_hop_frame(const struct relay_hop_message *msg, uint8_t *out, size_t out_cap) {
+    if (!msg || !out || out_cap < 2)
+        return 0;
+    uint8_t body[768];
+    size_t body_len = relay_encode_hop(msg, body, sizeof(body));
+    return frame_body(body, body_len, out, out_cap);
 }
 
 size_t relay_encode_stop_frame(const struct relay_stop_message *msg, uint8_t *out, size_t out_cap) {
@@ -402,13 +413,7 @@ size_t relay_encode_stop_frame(const struct relay_stop_message *msg, uint8_t *ou
         return 0;
     uint8_t body[768];
     size_t body_len = relay_encode_stop(msg, body, sizeof(body));
-    if (body_len == 0)
-        return 0;
-    size_t prefix = uvarint_encode(body_len, out);
-    if (prefix + body_len > out_cap)
-        return 0;
-    memcpy(out + prefix, body, body_len);
-    return prefix + body_len;
+    return frame_body(body, body_len, out, out_cap);
 }
 
 size_t relay_encode_hop_reserve(uint8_t *out, size_t out_cap) {
@@ -416,7 +421,12 @@ size_t relay_encode_hop_reserve(uint8_t *out, size_t out_cap) {
     memset(&msg, 0, sizeof(msg));
     msg.has_type = 1;
     msg.type = RELAY_HOP_RESERVE;
-    return relay_encode_hop_frame(&msg, out, out_cap);
+    return relay_encode_hop(&msg, out, out_cap);
+}
+
+size_t relay_encode_hop_reserve_frame(uint8_t *out, size_t out_cap) {
+    uint8_t body[16];
+    return frame_body(body, relay_encode_hop_reserve(body, sizeof(body)), out, out_cap);
 }
 
 size_t relay_encode_hop_connect(const uint8_t *dst_id, size_t dst_id_len,
@@ -430,7 +440,14 @@ size_t relay_encode_hop_connect(const uint8_t *dst_id, size_t dst_id_len,
     msg.has_peer = 1;
     memcpy(msg.peer.id, dst_id, dst_id_len);
     msg.peer.id_len = dst_id_len;
-    return relay_encode_hop_frame(&msg, out, out_cap);
+    return relay_encode_hop(&msg, out, out_cap);
+}
+
+size_t relay_encode_hop_connect_frame(const uint8_t *dst_id, size_t dst_id_len,
+                                      uint8_t *out, size_t out_cap) {
+    uint8_t body[128];
+    return frame_body(body, relay_encode_hop_connect(dst_id, dst_id_len, body, sizeof(body)),
+                      out, out_cap);
 }
 
 size_t relay_encode_hop_status(enum relay_status status,
@@ -446,7 +463,15 @@ size_t relay_encode_hop_status(enum relay_status status,
         msg.has_reservation = 1;
         msg.reservation = *reservation;
     }
-    return relay_encode_hop_frame(&msg, out, out_cap);
+    return relay_encode_hop(&msg, out, out_cap);
+}
+
+size_t relay_encode_hop_status_frame(enum relay_status status,
+                                     const struct relay_reservation *reservation,
+                                     uint8_t *out, size_t out_cap) {
+    uint8_t body[768];
+    return frame_body(body, relay_encode_hop_status(status, reservation, body, sizeof(body)),
+                      out, out_cap);
 }
 
 size_t relay_encode_stop_connect(const uint8_t *src_id, size_t src_id_len,
@@ -460,7 +485,14 @@ size_t relay_encode_stop_connect(const uint8_t *src_id, size_t src_id_len,
     msg.has_peer = 1;
     memcpy(msg.peer.id, src_id, src_id_len);
     msg.peer.id_len = src_id_len;
-    return relay_encode_stop_frame(&msg, out, out_cap);
+    return relay_encode_stop(&msg, out, out_cap);
+}
+
+size_t relay_encode_stop_connect_frame(const uint8_t *src_id, size_t src_id_len,
+                                       uint8_t *out, size_t out_cap) {
+    uint8_t body[128];
+    return frame_body(body, relay_encode_stop_connect(src_id, src_id_len, body, sizeof(body)),
+                      out, out_cap);
 }
 
 size_t relay_encode_stop_status(enum relay_status status, uint8_t *out, size_t out_cap) {
@@ -470,5 +502,10 @@ size_t relay_encode_stop_status(enum relay_status status, uint8_t *out, size_t o
     msg.type = RELAY_STOP_STATUS;
     msg.has_status = 1;
     msg.status = status;
-    return relay_encode_stop_frame(&msg, out, out_cap);
+    return relay_encode_stop(&msg, out, out_cap);
+}
+
+size_t relay_encode_stop_status_frame(enum relay_status status, uint8_t *out, size_t out_cap) {
+    uint8_t body[64];
+    return frame_body(body, relay_encode_stop_status(status, body, sizeof(body)), out, out_cap);
 }

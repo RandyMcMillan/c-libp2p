@@ -99,6 +99,11 @@ struct relay_stop_message {
 
 /* ------------------------------------------------------------------ */
 /* Encoders (return bytes written, 0 on error)                          */
+/*                                                                     */
+/* BARE names return the bare message body (no varint frame) for       */
+/* streams that add msgio framing themselves (e.g. the v2 dispatch     */
+/* adapter).  *_frame names return the varint-length-delimited frame   */
+/* for RAW streams.  Choosing wrong double-frames or under-frames.     */
 /* ------------------------------------------------------------------ */
 size_t relay_encode_hop(const struct relay_hop_message *msg, uint8_t *out, size_t out_cap);
 size_t relay_encode_stop(const struct relay_stop_message *msg, uint8_t *out, size_t out_cap);
@@ -107,16 +112,25 @@ size_t relay_encode_stop(const struct relay_stop_message *msg, uint8_t *out, siz
 size_t relay_encode_hop_frame(const struct relay_hop_message *msg, uint8_t *out, size_t out_cap);
 size_t relay_encode_stop_frame(const struct relay_stop_message *msg, uint8_t *out, size_t out_cap);
 
-/* Convenience builders */
+/* Convenience builders (bare = body, *_frame = varint-framed) */
 size_t relay_encode_hop_reserve(uint8_t *out, size_t out_cap);
+size_t relay_encode_hop_reserve_frame(uint8_t *out, size_t out_cap);
 size_t relay_encode_hop_connect(const uint8_t *dst_id, size_t dst_id_len,
                                 uint8_t *out, size_t out_cap);
+size_t relay_encode_hop_connect_frame(const uint8_t *dst_id, size_t dst_id_len,
+                                      uint8_t *out, size_t out_cap);
 size_t relay_encode_hop_status(enum relay_status status,
                                const struct relay_reservation *reservation,
                                uint8_t *out, size_t out_cap);
+size_t relay_encode_hop_status_frame(enum relay_status status,
+                                     const struct relay_reservation *reservation,
+                                     uint8_t *out, size_t out_cap);
 size_t relay_encode_stop_connect(const uint8_t *src_id, size_t src_id_len,
                                  uint8_t *out, size_t out_cap);
+size_t relay_encode_stop_connect_frame(const uint8_t *src_id, size_t src_id_len,
+                                       uint8_t *out, size_t out_cap);
 size_t relay_encode_stop_status(enum relay_status status, uint8_t *out, size_t out_cap);
+size_t relay_encode_stop_status_frame(enum relay_status status, uint8_t *out, size_t out_cap);
 
 /* ------------------------------------------------------------------ */
 /* Decoders (return 1 on success, 0 on failure)                         */
