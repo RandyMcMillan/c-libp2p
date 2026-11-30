@@ -1,5 +1,5 @@
 DEPS =
-OBJS = relay.o
+OBJS = relay.o dcutr.o
 
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS) -std=c11

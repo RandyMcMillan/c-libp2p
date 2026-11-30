@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "libp2p/relay/relay.h"
+#include "libp2p/relay/dcutr.h"
 
 /* Golden vector: RESERVE frame.
  * HopMessage{type:RESERVE=0} encodes to {0x08, 0x00}; the msgio varint frame
@@ -123,6 +124,39 @@ int test_relay_stop_status_golden(void) {
         return 0;
     uint8_t expected[] = { 0x04, 0x08, 0x01, 0x20, 0x64 };
     return memcmp(buf, expected, 5) == 0;
+}
+
+/* DCUtR HolePunch{type:SYNC=300} -> {0x08,0xAC,0x02} (field 1 varint 300). */
+int test_dcutr_sync_golden(void) {
+    uint8_t buf[64];
+    size_t n = dcutr_encode_sync(buf, sizeof(buf));
+    if (n != 3)
+        return 0;
+    uint8_t expected[] = { 0x08, 0xAC, 0x02 };
+    if (memcmp(buf, expected, 3) != 0)
+        return 0;
+    /* framed: varint(3) + body */
+    n = dcutr_encode_sync_frame(buf, sizeof(buf));
+    uint8_t fexpected[] = { 0x03, 0x08, 0xAC, 0x02 };
+    return n == 4 && memcmp(buf, fexpected, 4) == 0;
+}
+
+/* DCUtR CONNECT with two observed addrs round-trips (type + repeated ObsAddrs). */
+int test_dcutr_connect_roundtrip(void) {
+    const uint8_t a1[] = { 0x04, 0x7f, 0x00, 0x00, 0x01, 0x06, 0x1f, 0x91 };
+    const uint8_t a2[] = { 0x04, 0x01, 0x02, 0x03, 0x04, 0x06, 0x0f, 0xa1 };
+    const uint8_t *addrs[2] = { a1, a2 };
+    size_t lens[2] = { sizeof(a1), sizeof(a2) };
+    uint8_t buf[256];
+    size_t n = dcutr_encode_connect(addrs, lens, 2, buf, sizeof(buf));
+    if (n == 0)
+        return 0;
+    struct dcutr_message m;
+    if (!dcutr_decode(buf, n, &m))
+        return 0;
+    return m.has_type && m.type == DCUTR_CONNECT && m.addr_count == 2 &&
+           m.addr_lens[0] == sizeof(a1) && memcmp(m.addrs[0], a1, sizeof(a1)) == 0 &&
+           m.addr_lens[1] == sizeof(a2) && memcmp(m.addrs[1], a2, sizeof(a2)) == 0;
 }
 
 #endif /* TEST_RELAY_H */
