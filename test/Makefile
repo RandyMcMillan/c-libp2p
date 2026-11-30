@@ -28,10 +28,14 @@ else
 TLS_LIBS += -lstdc++ -Wl,--allow-multiple-definition
 endif
 
+# -Wno-stringop-overflow is GCC-only; clang++ rejects it under BoringSSL's
+# -Werror, so only pass it when the C++ compiler cmake will use accepts it.
+# BoringSSL picks clang-only warnings from the C compiler ID and applies them
+# to C++ too, so CC and CXX must be the same family (e.g. CC=clang CXX=clang++).
 $(BSSL_DIR)/libssl.a:
 	cd ../../boringssl && \
 	  BORINGSSL_CXX_FLAGS=""; \
-	  if [ "$$(uname -s)" = "Linux" ]; then \
+	  if echo 'int x;' | $${CXX:-c++} -x c++ -Werror -Wno-stringop-overflow -fsyntax-only - >/dev/null 2>&1; then \
 	      BORINGSSL_CXX_FLAGS="-Wno-stringop-overflow"; \
 	  fi; \
 	  cmake -B build-c-ipfs -S . -DCMAKE_BUILD_TYPE=Release \
