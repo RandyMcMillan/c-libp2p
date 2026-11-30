@@ -4,6 +4,8 @@
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <time.h>
+#include <errno.h>
 
 #include "libp2p/conn/yamux.h"
 #include "libp2p/utils/debug.h"
@@ -658,7 +660,14 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
         return NULL;
     }
 
-    /* Wait for the reader to deliver the SYN-ACK. */
+    /* Wait for the reader to deliver the SYN-ACK — but only briefly. Not every
+     * peer sends an explicit SYN-ACK (a WINDOW_UPDATE+ACK) for a new stream;
+     * JS-yamux (@libp2p/yamux) does not, while go-yamux does. The stream is
+     * usable as soon as our SYN is sent (the initial window is implicit), so
+     * proceed after a short timeout instead of blocking forever. */
+    struct timespec syn_deadline;
+    clock_gettime(CLOCK_REALTIME, &syn_deadline);
+    syn_deadline.tv_sec += 1;
     pthread_mutex_lock(&ctx->buf_mutex);
     while (!ctx->syn_ack_received) {
         if (ctx->closed || session->closed || session->reader_stop) {
@@ -671,7 +680,12 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
             free(stream);
             return NULL;
         }
-        pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
+        if (pthread_cond_timedwait(&ctx->buf_cond, &ctx->buf_mutex, &syn_deadline) == ETIMEDOUT &&
+            !ctx->syn_ack_received) {
+            DBG_SCOPE("yamux", "stream_open: no SYN-ACK within timeout; proceeding (stream %u)\n",
+                      ctx->stream_id);
+            break;
+        }
     }
     pthread_mutex_unlock(&ctx->buf_mutex);
 
