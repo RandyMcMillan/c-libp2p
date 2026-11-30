@@ -76,6 +76,7 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
         "/libp2p/circuit/relay/0.2.0/hop",
         "/libp2p/circuit/relay/0.2.0/stop",
         "/libp2p/autonat/1.0.0",
+        "/libp2p/dcutr",
     };
     v2_ps->protocols_count = sizeof(served_protocols) / sizeof(served_protocols[0]);
     v2_ps->protocols = (char**)calloc(v2_ps->protocols_count, sizeof(char*));
