@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
+#include <errno.h>
 
 #include "libp2p/net/ws.h"
 #include "libp2p/utils/logger.h"
@@ -126,6 +128,8 @@ static int ws_conn_drain(struct ws_conn *c) {
     return 0;
 }
 
+static void ws_listener_drain_all(struct ws_listener *l);
+
 static int ws_listen_callback(struct lws *wsi, enum lws_callback_reasons reason,
                               void *user, void *in, size_t len)
 {
@@ -206,39 +210,11 @@ static int ws_listen_callback(struct lws *wsi, enum lws_callback_reasons reason,
     }
 
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
-        /* A writer/close request arrived from another thread: re-scan. */
+        /* Fast path for cross-thread writers; the service loop's per-tick
+         * drain_all is the guaranteed path when this cancel was coalesced. */
         struct ws_listener *l = (struct ws_listener *)lws_context_user(lws_get_context(wsi));
-        libp2p_v2_logger_info("ws-listen", "event-wait-cancelled (rescan writers)\n");
-        if (l == NULL)
-            break;
-        pthread_mutex_lock(&l->list_m);
-        for (struct ws_conn *it = l->conns; it != NULL; it = it->next) {
-            pthread_mutex_lock(&it->m);
-            if (it->close_req && it->wsi != NULL) {
-                lws_set_timeout(it->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
-                it->wsi = NULL;
-            }
-            pthread_mutex_unlock(&it->m);
-            pthread_mutex_lock(&it->m);
-            int drain = (it->tx_pending && it->wsi != NULL);
-            pthread_mutex_unlock(&it->m);
-            if (drain)
-                ws_conn_drain(it); /* write directly: no WRITEABLE round trip */
-        }
-        /* Writers can race in DURING the scan and their lws_cancel_service
-         * coalesces into the event being handled — re-cancel if anything is
-         * still pending so the loop gets another pass (observed: a writer
-         * hung forever when its cancel merged with an in-flight scan). */
-        int more = 0;
-        for (struct ws_conn *it = l->conns; it != NULL; it = it->next) {
-            pthread_mutex_lock(&it->m);
-            if ((it->tx_pending || it->close_req) && it->wsi != NULL)
-                more = 1;
-            pthread_mutex_unlock(&it->m);
-        }
-        pthread_mutex_unlock(&l->list_m);
-        if (more)
-            lws_cancel_service(l->ctx);
+        if (l != NULL)
+            ws_listener_drain_all(l);
         break;
     }
 
@@ -266,10 +242,49 @@ static struct lws_protocols ws_listen_protocols[] = {
     { NULL, NULL, 0, 0 }
 };
 
+/* Drain every connection with a pending writer or close request. Runs on
+ * the service thread. lws_cancel_service is only a hint — a cancel that
+ * lands while the loop is awake (including our own re-cancel from inside
+ * EVENT_WAIT_CANCELLED) is dropped, which stranded a writer holding the
+ * yamux session lock until unrelated inbound traffic arrived (observed via
+ * lldb: ping echo in cond_wait, service thread asleep in poll). Calling
+ * this after EVERY lws_service return bounds writer latency to the service
+ * timeout regardless of lost cancels. */
+static void ws_listener_drain_all(struct ws_listener *l) {
+    pthread_mutex_lock(&l->list_m);
+    for (struct ws_conn *it = l->conns; it != NULL; it = it->next) {
+        int close_it = 0, drain_it = 0;
+        pthread_mutex_lock(&it->m);
+        if (it->close_req && it->wsi != NULL)
+            close_it = 1;
+        else if (it->tx_pending && it->wsi != NULL)
+            drain_it = 1;
+        pthread_mutex_unlock(&it->m);
+        if (close_it) {
+            pthread_mutex_lock(&it->m);
+            if (it->wsi != NULL) {
+                lws_set_timeout(it->wsi, PENDING_TIMEOUT_CLOSE_SEND, LWS_TO_KILL_ASYNC);
+                it->wsi = NULL;
+            }
+            pthread_mutex_unlock(&it->m);
+        } else if (drain_it) {
+            libp2p_v2_logger_info("ws-listen", "drain_all: draining pending writer tx_len=%zu sent=%zu\n",
+                                  it->tx_len, it->tx_sent);
+            ws_conn_drain(it);
+        }
+    }
+    pthread_mutex_unlock(&l->list_m);
+}
+
 static void *ws_listener_service_thread(void *arg) {
     struct ws_listener *l = (struct ws_listener *)arg;
-    while (!l->stop)
+    int tick = 0;
+    while (!l->stop) {
         lws_service(l->ctx, 50);
+        if (++tick % 100 == 0)
+            libp2p_v2_logger_info("ws-listen", "service tick %d\n", tick);
+        ws_listener_drain_all(l);
+    }
     return NULL;
 }
 
@@ -313,8 +328,25 @@ static ssize_t ws_listen_stream_write(struct Libp2pV2Stream *stream, const unsig
     c->tx_pending = 1;
     libp2p_v2_logger_info("ws-listen", "[tid=%p] write request %zu bytes; cancelling service\n", (void*)pthread_self(), count);
     lws_cancel_service(c->owner->ctx); /* wakes the service thread */
-    while (!c->write_done && !c->closed)
-        pthread_cond_wait(&c->c, &c->m);
+    /* lws_service does not reliably honor its poll timeout (observed 15s
+     * sleeps despite a 50ms request), so a lost/coalesced cancel would park
+     * this writer indefinitely. Re-cancel on every timed-wait expiry: the
+     * cancel DOES interrupt a sleeping poll, so a waiting writer guarantees
+     * its own progress within ~20ms. */
+    while (!c->write_done && !c->closed) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 20L * 1000L * 1000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        if (pthread_cond_timedwait(&c->c, &c->m, &ts) == ETIMEDOUT &&
+            !c->write_done && !c->closed) {
+            c->tx_pending = 1;
+            lws_cancel_service(c->owner->ctx);
+        }
+    }
     ssize_t sent = c->closed ? -1 : (ssize_t)c->tx_sent;
     libp2p_v2_logger_info("ws-listen", "[tid=%p] write done %zd/%zu closed=%d\n", (void*)pthread_self(), sent, count, c->closed);
     c->tx = NULL;
