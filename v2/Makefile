@@ -25,6 +25,7 @@ endif
 SRCS = src/net/multiaddr.c \
        src/net/tcp_dial.c \
        src/net/ws_dial.c \
+       src/net/ws_listen.c \
        src/peer/peerstore.c \
        src/conn/multistream.c \
        src/conn/noise.c \
