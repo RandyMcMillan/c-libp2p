@@ -333,7 +333,11 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u count=%zu send_window=%u\n",
                           ctx->stream_id, count, ctx->send_window);
-    if (ctx->session->closed || ctx->closed)
+    /* A peer FIN (ctx->closed) only EOFs the read side — yamux streams are
+     * half-closed, so writing must stay possible until WE send FIN or the
+     * peer RSTs (both set fin_sent). @libp2p/ping relies on this: it FINs
+     * immediately after sending and still expects the echo back. */
+    if (ctx->session->closed || ctx->fin_sent)
         return -1;
 
     if (count > YAMUX_MAX_PAYLOAD)
