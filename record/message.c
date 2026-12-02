@@ -36,7 +36,11 @@ struct KademliaMessage* libp2p_message_new() {
  */
 void libp2p_message_free(struct KademliaMessage* in) {
 	if (in != NULL) {
-		// a linked list of peer structs
+		/* Free node-by-node with plain free(): libp2p_utils_linked_list_free
+		 * frees the WHOLE chain from the given node, so calling it per
+		 * iteration turns the saved `next` into a use-after-free whenever a
+		 * list has two or more entries (observed: heap abort in the kad
+		 * responder once the closer-peer list held two peers). */
 		struct Libp2pLinkedList* current = in->closer_peer_head;
 		struct Libp2pLinkedList* next = NULL;
 		while (current != NULL) {
@@ -44,14 +48,11 @@ void libp2p_message_free(struct KademliaMessage* in) {
 			struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
 			/* peer_copy shares the sessionContext pointer; a message never
 			 * owns a session. Freeing the copy with it attached destroys the
-			 * LIVE session (observed: heap abort in the kad responder after
-			 * answering GET_PROVIDERS with a connected peer as a closer
-			 * peer). The provider loop below already does this. */
+			 * LIVE session. The provider loop below does the same. */
 			if (peer != NULL)
 				peer->sessionContext = NULL;
 			libp2p_peer_free(peer);
-			current->item = NULL;
-			libp2p_utils_linked_list_free(current);
+			free(current);
 			current = next;
 		}
 		if (in->key != NULL)
@@ -61,10 +62,10 @@ void libp2p_message_free(struct KademliaMessage* in) {
 			next = current->next;
 			struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
 			// don't delete the session context
-			peer->sessionContext = NULL;
+			if (peer != NULL)
+				peer->sessionContext = NULL;
 			libp2p_peer_free(peer);
-			current->item = NULL;
-			libp2p_utils_linked_list_free(current);
+			free(current);
 			current = next;
 		}
 		libp2p_record_free(in->record);
