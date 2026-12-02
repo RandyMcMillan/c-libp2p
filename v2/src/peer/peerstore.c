@@ -93,6 +93,8 @@ void libp2p_v2_peerstore_free(struct Libp2pV2Peerstore* peerstore) {
 
     if (peerstore->public_key != NULL) {
         free(peerstore->public_key);
+    if (peerstore->local_peer_id_bytes)
+        free(peerstore->local_peer_id_bytes);
     }
 
     if (peerstore->listen_addrs != NULL) {

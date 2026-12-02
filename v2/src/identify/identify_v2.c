@@ -7,6 +7,9 @@
 #include "libp2p/crypto/peerutils.h"
 #include "libp2p/utils/logger.h"
 #include "protobuf.h"
+#include <time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include "varint.h"
 
 IdentifyInfo* libp2p_identify_info_new(void) {
@@ -91,10 +94,134 @@ static int identify_write_all(struct Libp2pV2Stream* stream, const unsigned char
     return 1;
 }
 
+
+/* ---- signed peer record (identify field 8, #32) ------------------------ */
+
+/* binary multiaddr for "/ip4/<a>/tcp/<p>[/...]" or "/ip6/<a>/tcp/<p>[/...]";
+ * returns 0 for anything else (dns/ws-only forms are skipped in records) */
+static size_t identify_multiaddr_to_binary(const char* str, unsigned char* out, size_t cap) {
+    char ip[64];
+    unsigned int port = 0;
+    size_t off = 0;
+    if (sscanf(str, "/ip4/%63[^/]/tcp/%u", ip, &port) == 2) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, ip, &a) != 1 || cap < 7)
+            return 0;
+        /* wildcard and loopback addrs are never signed: undialable for
+         * remote peers, and js-libp2p rejects identifies whose signed
+         * record carries them */
+        if (a.s_addr == 0 || (ntohl(a.s_addr) >> 24) == 127)
+            return 0;
+        out[0] = 0x04; /* ip4 */
+        memcpy(out + 1, &a, 4);
+        off = 5;
+    } else if (sscanf(str, "/ip6/%63[^/]/tcp/%u", ip, &port) == 2) {
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, ip, &a6) != 1 || cap < 19)
+            return 0;
+        if (IN6_IS_ADDR_LOOPBACK(&a6) || IN6_IS_ADDR_UNSPECIFIED(&a6))
+            return 0;
+        out[0] = 0x29; /* ip6 */
+        memcpy(out + 1, &a6, 16);
+        off = 17;
+    } else {
+        return 0;
+    }
+    if (off + 3 > cap)
+        return 0;
+    out[off++] = 0x06; /* tcp */
+    out[off++] = (unsigned char)((port >> 8) & 0xff);
+    out[off++] = (unsigned char)(port & 0xff);
+    return off;
+}
+
+/* PeerRecord{peerID=1, seq=2, addrs=3*} wrapped in Envelope{payloadType=1,
+ * payload=2, publicKey=3, signature=4}; signature over
+ * "libp2p-envelope:" + payloadType + payload with the identity key. */
+static int identify_build_signed_peer_record(struct Libp2pV2Peerstore* peerstore,
+                                             unsigned char* out, size_t cap, size_t* out_len) {
+    if (peerstore->record_sign == NULL || peerstore->local_peer_id_bytes == NULL ||
+        peerstore->public_key == NULL)
+        return 0;
+
+    unsigned char record[2048];
+    size_t written = 0, bytes = 0;
+    if (!protobuf_encode_length_delimited(1, WIRETYPE_LENGTH_DELIMITED,
+                                          (const char*)peerstore->local_peer_id_bytes,
+                                          peerstore->local_peer_id_bytes_len,
+                                          record, sizeof(record), &bytes))
+        return 0;
+    written += bytes;
+    unsigned long long seq = (unsigned long long)time(NULL) * 1000000000ULL;
+    if (!protobuf_encode_varint(2, WIRETYPE_VARINT, seq, record + written, sizeof(record) - written, &bytes))
+        return 0;
+    written += bytes;
+    if (peerstore->listen_addrs) {
+        for (size_t i = 0; i < peerstore->listen_addrs_count; i++) {
+            unsigned char ma[64];
+            size_t ma_len = identify_multiaddr_to_binary(peerstore->listen_addrs[i], ma, sizeof(ma));
+            if (ma_len == 0)
+                continue;
+            if (!protobuf_encode_length_delimited(3, WIRETYPE_LENGTH_DELIMITED,
+                                                  (const char*)ma, ma_len,
+                                                  record + written, sizeof(record) - written, &bytes))
+                return 0;
+            written += bytes;
+        }
+    }
+
+    /* envelope payloadType = multicodec varint for libp2p-peer-record
+     * (0x0301 -> bytes 03 01, per the multicodec table); the signed bytes
+     * are varint(len)+part for domain "libp2p-peer-record", payloadType,
+     * and payload (go/js envelope formatSignaturePayload). */
+    static const char domain[] = "libp2p-peer-record";
+    static const unsigned char payload_type[2] = { 0x03, 0x01 };
+    unsigned char signable[sizeof(record) + 64];
+    size_t sp = 0;
+    size_t vb = 0;
+    varint_encode(sizeof(domain) - 1, signable + sp, sizeof(signable) - sp, &vb); sp += vb;
+    memcpy(signable + sp, domain, sizeof(domain) - 1); sp += sizeof(domain) - 1;
+    varint_encode(sizeof(payload_type), signable + sp, sizeof(signable) - sp, &vb); sp += vb;
+    memcpy(signable + sp, payload_type, sizeof(payload_type)); sp += sizeof(payload_type);
+    varint_encode(written, signable + sp, sizeof(signable) - sp, &vb); sp += vb;
+    memcpy(signable + sp, record, written); sp += written;
+
+    unsigned char* sig = NULL;
+    size_t sig_len = 0;
+    if (!peerstore->record_sign(peerstore->record_sign_ctx, signable, sp, &sig, &sig_len) || sig == NULL)
+        return 0;
+
+    /* envelope.proto: publicKey=1, payloadType=2, payload=3, signature=5
+     * (field 4 is unused) */
+    size_t w = 0;
+    int ok = protobuf_encode_length_delimited(1, WIRETYPE_LENGTH_DELIMITED,
+                                              (const char*)peerstore->public_key,
+                                              peerstore->public_key_len,
+                                              out, cap, &bytes);
+    w += bytes;
+    ok = ok && protobuf_encode_length_delimited(2, WIRETYPE_LENGTH_DELIMITED,
+                                                (const char*)payload_type, sizeof(payload_type),
+                                                out + w, cap - w, &bytes);
+    w += bytes;
+    ok = ok && protobuf_encode_length_delimited(3, WIRETYPE_LENGTH_DELIMITED,
+                                                (const char*)record, written,
+                                                out + w, cap - w, &bytes);
+    w += bytes;
+    ok = ok && protobuf_encode_length_delimited(5, WIRETYPE_LENGTH_DELIMITED,
+                                                (const char*)sig, sig_len,
+                                                out + w, cap - w, &bytes);
+    w += bytes;
+    free(sig);
+    if (!ok)
+        return 0;
+    *out_len = w;
+    return 1;
+}
+
 int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2Peerstore* peerstore) {
     if (!stream || !peerstore) return 0;
 
-    unsigned char buf[4096];
+    unsigned char buf[8192];
     size_t written = 0;
     size_t bytes = 0;
 
@@ -151,6 +278,20 @@ int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2
                                               buf + written, sizeof(buf) - written, &bytes))
             return 0;
         written += bytes;
+    }
+
+    /* Field 8: signedPeerRecord (libp2p envelope) — go/js peers treat
+     * announced addrs as unverified without it. */
+    if (peerstore->record_sign != NULL) {
+        unsigned char record[4096];
+        size_t record_len = 0;
+        if (identify_build_signed_peer_record(peerstore, record, sizeof(record), &record_len)) {
+            if (!protobuf_encode_length_delimited(8, WIRETYPE_LENGTH_DELIMITED,
+                                                  (const char*)record, record_len,
+                                                  buf + written, sizeof(buf) - written, &bytes))
+                return 0;
+            written += bytes;
+        }
     }
 
     /* go-libp2p sends Identify as a length-delimited (msgio) protobuf. */

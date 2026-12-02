@@ -13,7 +13,11 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
                                         char** listen_addrs,
                                         size_t listen_addrs_count,
                                         const unsigned char* observed_addr,
-                                        size_t observed_addr_len) {
+                                        size_t observed_addr_len,
+                                        const unsigned char* peer_id_bytes,
+                                        size_t peer_id_bytes_len,
+                                        libp2p_identify_record_sign_fn record_sign,
+                                        void* record_sign_ctx) {
     if (!stream)
         return 0;
 
@@ -51,6 +55,17 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
             }
         }
     }
+
+    /* Signed peer record material (#32) */
+    if (peer_id_bytes && peer_id_bytes_len > 0) {
+        v2_ps->local_peer_id_bytes = (unsigned char*)malloc(peer_id_bytes_len);
+        if (v2_ps->local_peer_id_bytes) {
+            memcpy(v2_ps->local_peer_id_bytes, peer_id_bytes, peer_id_bytes_len);
+            v2_ps->local_peer_id_bytes_len = peer_id_bytes_len;
+        }
+    }
+    v2_ps->record_sign = record_sign;
+    v2_ps->record_sign_ctx = record_sign_ctx;
 
     /* Listen addresses */
     if (listen_addrs && listen_addrs_count > 0) {

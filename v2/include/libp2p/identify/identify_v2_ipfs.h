@@ -17,6 +17,9 @@ struct Libp2pV2Stream;
  * @param listen_addrs_count Number of entries in listen_addrs.
  * @return 1 on success, 0 on failure.
  */
+typedef int (*libp2p_identify_record_sign_fn)(void* ctx, const unsigned char* data, size_t len,
+                                              unsigned char** sig, size_t* sig_len);
+
 int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
                                         const char* peer_id,
                                         const unsigned char* public_key_der,
@@ -24,6 +27,10 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
                                         char** listen_addrs,
                                         size_t listen_addrs_count,
                                         const unsigned char* observed_addr,
-                                        size_t observed_addr_len);
+                                        size_t observed_addr_len,
+                                        const unsigned char* peer_id_bytes,
+                                        size_t peer_id_bytes_len,
+                                        libp2p_identify_record_sign_fn record_sign,
+                                        void* record_sign_ctx);
 
 #endif

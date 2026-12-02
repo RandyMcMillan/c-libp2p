@@ -35,6 +35,15 @@ struct Libp2pV2Peerstore {
     /* Observed address (binary multiaddr bytes) for Identify field 4 */
     char* observed_addr;
     size_t observed_addr_len;
+    /* Raw local peer id bytes (multihash) for the signed peer record */
+    unsigned char* local_peer_id_bytes;
+    size_t local_peer_id_bytes_len;
+    /* Signed peer record (identify field 8): when set, responses carry a
+     * libp2p envelope (payload type "libp2p-peer-record") signed via this
+     * callback over "libp2p-envelope:" + payloadType + payload. */
+    int (*record_sign)(void* ctx, const unsigned char* data, size_t len,
+                       unsigned char** sig, size_t* sig_len);
+    void* record_sign_ctx;
 };
 
 struct Libp2pV2Peerstore* libp2p_v2_peerstore_new(const char* local_peer_id);
