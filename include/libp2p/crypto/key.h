@@ -6,7 +6,7 @@
  * Utilities for public keys
  */
 
-enum KeyType { KEYTYPE_RSA, KEYTYPE_ED25519, KEYTYPE_INVALID };
+enum KeyType { KEYTYPE_RSA, KEYTYPE_ED25519, KEYTYPE_SECP256K1 = 2, KEYTYPE_ECDSA = 3, KEYTYPE_INVALID };
 
 struct PublicKey {
 	enum KeyType type;

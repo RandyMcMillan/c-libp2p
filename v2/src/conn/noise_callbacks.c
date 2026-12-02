@@ -84,6 +84,18 @@ static int noise_cb_verify_raw(const uint8_t *identity_key, size_t identity_key_
     } else if (pub_key->type == KEYTYPE_ED25519) {
         ret = libp2p_crypto_verify_ed25519(pub_key->data, pub_key->data_size,
                                            data, data_len, sig, sig_len);
+    } else if (pub_key->type == KEYTYPE_SECP256K1) {
+        ret = libp2p_crypto_verify_secp256k1(pub_key->data, pub_key->data_size,
+                                             data, data_len, sig, sig_len);
+        libp2p_v2_logger_info("noise", "secp256k1 verify: keylen=%zu siglen=%zu datalen=%zu -> %d\n",
+                              pub_key->data_size, sig_len, data_len, ret);
+    } else if (pub_key->type == KEYTYPE_ECDSA) {
+        ret = libp2p_crypto_verify_ecdsa_p256(pub_key->data, pub_key->data_size,
+                                              data, data_len, sig, sig_len);
+        libp2p_v2_logger_info("noise", "ecdsa-p256 verify: keylen=%zu siglen=%zu datalen=%zu -> %d\n",
+                              pub_key->data_size, sig_len, data_len, ret);
+    } else {
+        libp2p_v2_logger_error("noise", "verify: unsupported key type %d\n", (int)pub_key->type);
     }
 
     libp2p_crypto_public_key_free(pub_key);
