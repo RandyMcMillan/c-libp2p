@@ -9,6 +9,10 @@
 
 struct Libp2pV2Stream* libp2p_net_ws_dial(const char* ip_address, uint16_t port);
 
+/* Extended dial: accepts dns4 hostnames (lws resolves them) and TLS (wss,
+ * SNI from the host). use_tls=0 is plain ws. */
+struct Libp2pV2Stream* libp2p_net_ws_dial_ex(const char* host, uint16_t port, int use_tls);
+
 /* WebSocket listener: one lws context + service thread; accept() blocks and
  * returns a Libp2pV2Stream per inbound connection (same shape as an accepted
  * TCP fd, for the daemon's inbound pipeline). */
