@@ -66,13 +66,17 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
     /* Application protocols we serve inbound (announced via Identify).
      * Relay hop/stop and AutoNAT are listed so peers discover the services
      * (kubo's AutoNAT client only probes servers advertised here, and its
-     * relay client learns hop support the same way). */
+     * relay client learns hop support the same way). meshsub MUST be listed:
+     * go-pubsub only registers a peer for pubsub when identify completes
+     * with a pubsub protocol in the list (peer_notify.go), so without it
+     * kubo never meshes with us and pubsub delivery silently never happens. */
     static const char* served_protocols[] = {
         "/ipfs/id/1.0.0",
         "/ipfs/id/push/1.0.0",
         "/ipfs/ping/1.0.0",
         "/ipfs/kad/1.0.0",
         "/ipfs/bitswap/1.2.0",
+        "/meshsub/1.1.0",
         "/libp2p/circuit/relay/0.2.0/hop",
         "/libp2p/circuit/relay/0.2.0/stop",
         "/libp2p/autonat/1.0.0",
