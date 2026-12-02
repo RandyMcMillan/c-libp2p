@@ -204,9 +204,6 @@ static int mdns_read_name(const unsigned char* p, size_t len, size_t* pos, char*
 }
 
 static uint16_t mdns_u16(const unsigned char* p) { return (uint16_t)((p[0] << 8) | p[1]); }
-static uint32_t mdns_u32(const unsigned char* p) {
-	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
 
 /* case-insensitive suffix check for either discovery service */
 static int mdns_name_is_service(const char* name) {
@@ -509,15 +506,25 @@ int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
 		close(fd);
 		return 0;
 	}
+	/* pin multicast to a real LAN interface: hosts whose default multicast
+	 * route points at a VPN/utun otherwise fail sends with "no route to
+	 * host" and join the group on the wrong interface */
+	uint32_t if_addr = mdns_pick_interface_addr(NULL);
 	struct ip_mreq mreq;
 	memset(&mreq, 0, sizeof(mreq));
 	inet_pton(AF_INET, MDNS_GROUP, &mreq.imr_multiaddr);
-	mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+	mreq.imr_interface.s_addr = if_addr;
 	if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
 		libp2p_v2_logger_error("mdns", "multicast join failed: %s\n", strerror(errno));
 		close(fd);
 		return 0;
 	}
+	struct in_addr mcast_if;
+	mcast_if.s_addr = if_addr;
+	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mcast_if, sizeof(mcast_if));
+	/* mDNS wants TTL 255; some responders discard lower */
+	unsigned char mcast_ttl = 255;
+	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &mcast_ttl, sizeof(mcast_ttl));
 	int loop = 1;
 	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
