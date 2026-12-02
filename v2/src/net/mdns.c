@@ -261,6 +261,8 @@ static uint32_t mdns_pick_interface_addr(const struct sockaddr_in* peer) {
 	return fallback;
 }
 
+static int mdns_send_group(struct libp2p_v2_mdns* m, const void* data, size_t len);
+
 /* ---------------- discovery handling ----------------------------------- */
 
 struct mdns_seen {
@@ -404,27 +406,37 @@ static void mdns_handle_packet(struct libp2p_v2_mdns* m, const unsigned char* p,
 			struct mdns_buf resp;
 			uint32_t a_addr = mdns_pick_interface_addr(from);
 			size_t rlen = mdns_build_response(m, &resp, a_addr);
-			struct sockaddr_in dest;
-			memset(&dest, 0, sizeof(dest));
-			dest.sin_family = AF_INET;
-			dest.sin_port = htons(MDNS_PORT);
-			inet_pton(AF_INET, MDNS_GROUP, &dest.sin_addr);
-			sendto(m->fd, resp.data, rlen, 0, (struct sockaddr*)&dest, sizeof(dest));
+			mdns_send_group(m, resp.data, rlen);
 		}
 	}
 }
 
 /* ---------------- service thread ---------------------------------------- */
 
-static void mdns_send_query(struct libp2p_v2_mdns* m) {
-	struct mdns_buf q;
-	mdns_build_query(&q);
+/* sendto the multicast group; a UDP pcb caches its route, so after a
+ * Wi-Fi flap/roam every send fails EHOSTUNREACH on a socket that worked at
+ * bind time (observed on an idle MacBook: fresh sockets fine, the daemon's
+ * socket permanently broken). Re-pinning IP_MULTICAST_IF forces the route
+ * to be re-evaluated — retry once on failure. */
+static int mdns_send_group(struct libp2p_v2_mdns* m, const void* data, size_t len) {
 	struct sockaddr_in dest;
 	memset(&dest, 0, sizeof(dest));
 	dest.sin_family = AF_INET;
 	dest.sin_port = htons(MDNS_PORT);
 	inet_pton(AF_INET, MDNS_GROUP, &dest.sin_addr);
-	if (sendto(m->fd, q.data, q.len, 0, (struct sockaddr*)&dest, sizeof(dest)) < 0)
+	if (sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0)
+		return 1;
+	uint32_t again = mdns_pick_interface_addr(NULL);
+	struct in_addr ia;
+	ia.s_addr = again;
+	setsockopt(m->fd, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof(ia));
+	return sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0;
+}
+
+static void mdns_send_query(struct libp2p_v2_mdns* m) {
+	struct mdns_buf q;
+	mdns_build_query(&q);
+	if (!mdns_send_group(m, q.data, q.len))
 		libp2p_v2_logger_error("mdns", "query send failed: %s\n", strerror(errno));
 	m->last_query = time(NULL);
 }
