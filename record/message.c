@@ -42,6 +42,13 @@ void libp2p_message_free(struct KademliaMessage* in) {
 		while (current != NULL) {
 			next = current->next;
 			struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
+			/* peer_copy shares the sessionContext pointer; a message never
+			 * owns a session. Freeing the copy with it attached destroys the
+			 * LIVE session (observed: heap abort in the kad responder after
+			 * answering GET_PROVIDERS with a connected peer as a closer
+			 * peer). The provider loop below already does this. */
+			if (peer != NULL)
+				peer->sessionContext = NULL;
 			libp2p_peer_free(peer);
 			current->item = NULL;
 			libp2p_utils_linked_list_free(current);

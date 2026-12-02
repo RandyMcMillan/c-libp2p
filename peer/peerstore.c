@@ -161,6 +161,11 @@ int libp2p_peerstore_add_peer(struct Peerstore* peerstore, const struct Libp2pPe
 	if (peer_entry != NULL) {
 		libp2p_logger_debug("peerstore", "Attempted to add %s to peerstore, but already there. Checking if we need to update addresses.\n", ma_string);
 		libp2p_peerstore_update_addresses(peer_entry->peer, peer);
+		/* A live connection must not stay invisible: callers re-add peers
+		 * with CONNECTION_TYPE_CONNECTED after a successful dial, and DHT
+		 * candidate seeding filters on it. Only upgrade, never downgrade. */
+		if (peer->connection_type == CONNECTION_TYPE_CONNECTED && peer_entry->peer != NULL)
+			peer_entry->peer->connection_type = CONNECTION_TYPE_CONNECTED;
 		return 1;
 	}
 
