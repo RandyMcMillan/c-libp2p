@@ -2,6 +2,7 @@
 #include <time.h>
 
 #include "multiaddr/multiaddr.h"
+#include "multiaddr/base58.h"
 #include "protobuf.h"
 #include "libp2p/net/multistream.h"
 #include "libp2p/peer/peer.h"
@@ -173,8 +174,14 @@ static char string_retval[100];
  * @returns the peer id as a null terminated string
  */
 char* libp2p_peer_id_to_string(const struct Libp2pPeer* in) {
-	memcpy(string_retval, in->id, in->id_size);
-	string_retval[in->id_size] = 0;
+	/* id_size comes off the wire (kad responses carry raw peer ids of any
+	 * claimed length); an unbounded copy overflows this 100-byte static. */
+	size_t n = 0;
+	if (in != NULL && in->id != NULL) {
+		n = in->id_size < sizeof(string_retval) - 1 ? in->id_size : sizeof(string_retval) - 1;
+		memcpy(string_retval, in->id, n);
+	}
+	string_retval[n] = 0;
 	return string_retval;
 }
 
@@ -218,8 +225,24 @@ int libp2p_peer_protobuf_encode(struct Libp2pPeer* in, unsigned char* buffer, si
 	size_t bytes_used = 0;
 	*bytes_written = 0;
 	int retVal = 0;
+	/* The wire id field is the RAW multihash; the peerstore convention is
+	 * the base58 string. Convert so kubo can read our peer records (our
+	 * base58-string ids on the wire were unreadable to conforming peers).
+	 * Raw ids (already multihash bytes) pass through. */
+	const unsigned char* wire_id = (const unsigned char*)in->id;
+	size_t wire_id_size = in->id_size;
+	unsigned char raw_id[64];
+	if (in->id != NULL && in->id_size > 0 && in->id_size < 120 &&
+	    (in->id[0] == 'Q' || in->id[0] == '1') && memchr(in->id, 0, in->id_size) == NULL) {
+		unsigned char* tmp = raw_id;
+		size_t raw_len = sizeof(raw_id);
+		if (multiaddr_encoding_base58_decode(in->id, in->id_size, &tmp, &raw_len) && raw_len > 0) {
+			wire_id = raw_id;
+			wire_id_size = raw_len;
+		}
+	}
 	// field 1 (id)
-	retVal = protobuf_encode_length_delimited(1, WIRETYPE_LENGTH_DELIMITED, in->id, in->id_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+	retVal = protobuf_encode_length_delimited(1, WIRETYPE_LENGTH_DELIMITED, (char*)wire_id, wire_id_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 	if (retVal == 0)
 		return 0;
 	*bytes_written += bytes_used;
@@ -279,6 +302,33 @@ int libp2p_peer_protobuf_decode(unsigned char* in, size_t in_size, struct Libp2p
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&(ptr->id),&(ptr->id_size), &bytes_read))
 					goto exit;
 				pos += bytes_read;
+				/* Wire ids are RAW multihash bytes; the peerstore convention
+				 * is the base58 string (every string-based consumer —
+				 * session registry, bitswap attribution, the findprovs API —
+				 * keys on it). Normalize here; ids that are already
+				 * printable base58 text (older c-ipfs peers) pass through. */
+				if (ptr->id != NULL && ptr->id_size > 0) {
+					int printable = 1;
+					for (size_t ci = 0; ci < ptr->id_size; ci++) {
+						unsigned char c = (unsigned char)ptr->id[ci];
+						if (c < 0x21 || c > 0x7e) { printable = 0; break; }
+					}
+					if (!printable) {
+						unsigned char b58buf[128];
+						unsigned char* b58p = b58buf;
+						size_t b58len = sizeof(b58buf);
+						if (multiaddr_encoding_base58_encode((const unsigned char*)ptr->id, ptr->id_size, &b58p, &b58len) &&
+						    b58len > 0 && b58len < sizeof(b58buf)) {
+							free(ptr->id);
+							ptr->id = malloc(b58len + 1);
+							if (ptr->id == NULL)
+								goto exit;
+							memcpy(ptr->id, b58buf, b58len);
+							ptr->id[b58len] = 0;
+							ptr->id_size = b58len;
+						}
+					}
+				}
 				break;
 			case (2): { // multiaddress bytes
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, &buffer, &buffer_size, &bytes_read))

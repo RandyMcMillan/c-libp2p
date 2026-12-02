@@ -133,6 +133,11 @@ int libp2p_net_multistream_peek(void* stream_context) {
 		return -1;
 
 	struct MultistreamContext* multistream_context = (struct MultistreamContext*)stream_context;
+	/* The wrapped stream can already be torn down by a concurrent session
+	 * close (observed: SIGSEGV peeking legacy bootstrap-fallback sessions
+	 * against public peers). */
+	if (multistream_context->stream == NULL)
+		return -1;
 	struct Stream* parent_stream = multistream_context->stream->parent_stream;
 	if (parent_stream == NULL)
 		return -1;

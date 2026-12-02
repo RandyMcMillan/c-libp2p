@@ -3,13 +3,59 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 
 #include "libp2p/net/tcp.h"
 #include "libp2p/utils/logger.h"
+
+/* Bounded connect: a blocking connect() to an unreachable host can sit for
+ * ~75s (macOS default), and the DHT lookup dials strangers sequentially —
+ * a few dead peers used to eat the entire fetch window. 10s matches kubo's
+ * dial timeout. */
+#define TCP_DIAL_CONNECT_TIMEOUT_SECS 10
+
+static int tcp_connect_bounded(int fd, const struct sockaddr* addr, socklen_t addrlen) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        flags = 0;
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return connect(fd, addr, addrlen);
+    int rc = connect(fd, addr, addrlen);
+    if (rc < 0 && errno == EINPROGRESS) {
+        fd_set wset;
+        FD_ZERO(&wset);
+        FD_SET(fd, &wset);
+        struct timeval tv;
+        tv.tv_sec = TCP_DIAL_CONNECT_TIMEOUT_SECS;
+        tv.tv_usec = 0;
+        rc = select(fd + 1, NULL, &wset, NULL, &tv);
+        if (rc > 0) {
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0)
+                rc = -1;
+            else if (soerr != 0) {
+                errno = soerr;
+                rc = -1;
+            } else {
+                rc = 0;
+            }
+        } else {
+            if (rc == 0)
+                errno = ETIMEDOUT;
+            rc = -1;
+        }
+    }
+    int saved = errno;
+    fcntl(fd, F_SETFL, flags); /* back to blocking for stream reads */
+    errno = saved;
+    return rc;
+}
 
 struct tcp_stream_context {
     int fd;
@@ -104,7 +150,7 @@ struct Libp2pV2Stream* libp2p_net_tcp_dial(const char* ip_address, uint16_t port
         return NULL;
     }
 
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+    if (tcp_connect_bounded(fd, res->ai_addr, res->ai_addrlen) < 0) {
         libp2p_v2_logger_error("tcp", "connect to %s:%u failed: %s\n", ip_address, port, strerror(errno));
         close(fd);
         freeaddrinfo(res);
