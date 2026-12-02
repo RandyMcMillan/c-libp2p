@@ -436,7 +436,10 @@ static int mdns_send_group(struct libp2p_v2_mdns* m, const void* data, size_t le
 		return 0;
 	close(m->fd);
 	m->fd = fd;
-	return sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0;
+	if (sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0)
+		return 1;
+	libp2p_v2_logger_error("mdns", "retry send failed: %s (fd %d)\n", strerror(errno), m->fd);
+	return 0;
 }
 
 static void mdns_send_query(struct libp2p_v2_mdns* m) {
@@ -541,7 +544,14 @@ static int mdns_socket_open(uint32_t* out_if_addr) {
 	}
 	struct in_addr mcast_if;
 	mcast_if.s_addr = if_addr;
-	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mcast_if, sizeof(mcast_if));
+	if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mcast_if, sizeof(mcast_if)) < 0)
+		libp2p_v2_logger_error("mdns", "IP_MULTICAST_IF(%s) failed: %s\n", inet_ntoa(mcast_if), strerror(errno));
+	{
+		struct in_addr chk;
+		socklen_t cl = sizeof(chk);
+		if (getsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &chk, &cl) == 0)
+			libp2p_v2_logger_info("mdns", "multicast IF readback: %s (fd %d)\n", inet_ntoa(chk), fd);
+	}
 	/* mDNS wants TTL 255; some responders discard lower */
 	unsigned char mcast_ttl = 255;
 	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &mcast_ttl, sizeof(mcast_ttl));
