@@ -262,6 +262,7 @@ static uint32_t mdns_pick_interface_addr(const struct sockaddr_in* peer) {
 }
 
 static int mdns_send_group(struct libp2p_v2_mdns* m, const void* data, size_t len);
+static int mdns_socket_open(uint32_t* out_if_addr);
 
 /* ---------------- discovery handling ----------------------------------- */
 
@@ -426,10 +427,15 @@ static int mdns_send_group(struct libp2p_v2_mdns* m, const void* data, size_t le
 	inet_pton(AF_INET, MDNS_GROUP, &dest.sin_addr);
 	if (sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0)
 		return 1;
-	uint32_t again = mdns_pick_interface_addr(NULL);
-	struct in_addr ia;
-	ia.s_addr = again;
-	setsockopt(m->fd, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof(ia));
+	/* the pcb's cached route is dead (Wi-Fi flap/roam on an idle host) —
+	 * re-pinning does not clear it; only a fresh socket routes again.
+	 * Runs on the mDNS thread only, so reopening m->fd is race-free. */
+	libp2p_v2_logger_info("mdns", "send failed (%s) — reopening multicast socket\n", strerror(errno));
+	int fd = mdns_socket_open(NULL);
+	if (fd < 0)
+		return 0;
+	close(m->fd);
+	m->fd = fd;
 	return sendto(m->fd, data, len, 0, (struct sockaddr*)&dest, sizeof(dest)) >= 0;
 }
 
@@ -497,12 +503,14 @@ libp2p_v2_mdns_t* libp2p_v2_mdns_new(const char* our_peer_id, uint16_t tcp_port,
 	return m;
 }
 
-int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
-	if (m == NULL || m->fd >= 0)
-		return 0;
+/* (re)open the multicast socket: bind 5353, join the group on a real LAN
+ * interface, pin sends to it. Called at start and by the send-failure
+ * recovery — a UDP pcb whose cached route died (Wi-Fi flap on an idle
+ * host) never recovers via setsockopt; only a fresh socket routes again. */
+static int mdns_socket_open(uint32_t* out_if_addr) {
 	int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (fd < 0)
-		return 0;
+		return -1;
 	int reuse = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #ifdef SO_REUSEPORT
@@ -516,7 +524,7 @@ int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
 	if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
 		libp2p_v2_logger_error("mdns", "bind :5353 failed: %s\n", strerror(errno));
 		close(fd);
-		return 0;
+		return -1;
 	}
 	/* pin multicast to a real LAN interface: hosts whose default multicast
 	 * route points at a VPN/utun otherwise fail sends with "no route to
@@ -529,7 +537,7 @@ int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
 	if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
 		libp2p_v2_logger_error("mdns", "multicast join failed: %s\n", strerror(errno));
 		close(fd);
-		return 0;
+		return -1;
 	}
 	struct in_addr mcast_if;
 	mcast_if.s_addr = if_addr;
@@ -539,6 +547,18 @@ int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
 	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &mcast_ttl, sizeof(mcast_ttl));
 	int loop = 1;
 	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+	if (out_if_addr != NULL)
+		*out_if_addr = if_addr;
+	return fd;
+}
+
+int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
+	if (m == NULL || m->fd >= 0)
+		return 0;
+	uint32_t if_addr = 0;
+	int fd = mdns_socket_open(&if_addr);
+	if (fd < 0)
+		return 0;
 
 	m->fd = fd;
 	m->running = 1;
@@ -550,7 +570,12 @@ int libp2p_v2_mdns_start(libp2p_v2_mdns_t* m) {
 		m->fd = -1;
 		return 0;
 	}
-	libp2p_v2_logger_info("mdns", "mDNS discovery active for %s (tcp %u)\n", m->peer_id, (unsigned)m->tcp_port);
+	{
+		struct in_addr picked;
+		picked.s_addr = if_addr;
+		libp2p_v2_logger_info("mdns", "mDNS discovery active for %s (tcp %u, multicast via %s)\n",
+			m->peer_id, (unsigned)m->tcp_port, inet_ntoa(picked));
+	}
 	return 1;
 }
 
