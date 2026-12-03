@@ -14,6 +14,8 @@ struct Libp2pV2Stream* libp2p_net_ws_dial(const char* ip_address, uint16_t port)
 struct Libp2pV2Stream* libp2p_net_ws_dial_ex(const char* host, uint16_t port, int use_tls);
 /* switch a dialed stream to TEXT frames (default binary; nostr needs text) */
 void libp2p_net_ws_stream_set_text(struct Libp2pV2Stream* stream, int text_mode);
+/* same for an accepted (listener-side) stream */
+void libp2p_net_ws_listener_stream_set_text(struct Libp2pV2Stream* stream, int text_mode);
 
 /* WebSocket listener: one lws context + service thread; accept() blocks and
  * returns a Libp2pV2Stream per inbound connection (same shape as an accepted

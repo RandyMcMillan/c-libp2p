@@ -52,6 +52,7 @@ struct ws_conn {
     int close_req;    /* stream->close asked the service thread to close */
     int cb_done;      /* CLOSED callback delivered (wsi is dead) */
     int stream_done;  /* stream close called */
+    int text_mode;    /* LWS_WRITE_TEXT for spec-strict protocols (nostr) */
 };
 
 struct ws_listener {
@@ -108,7 +109,10 @@ static int ws_conn_drain(struct ws_conn *c) {
             return -1;
         }
         memcpy(&wbuf[LWS_PRE], c->tx + c->tx_sent, chunk);
-        int n = lws_write(c->wsi, &wbuf[LWS_PRE], chunk, LWS_WRITE_BINARY);
+        /* NOTE: each chunk becomes its own ws message; text-mode callers
+         * (nostr) must keep single writes under this 64K chunk size */
+        int n = lws_write(c->wsi, &wbuf[LWS_PRE], chunk,
+                          c->text_mode ? LWS_WRITE_TEXT : LWS_WRITE_BINARY);
         free(wbuf);
         if (n < 0) {
             c->closed = 1;
@@ -353,6 +357,15 @@ static ssize_t ws_listen_stream_write(struct Libp2pV2Stream *stream, const unsig
     pthread_mutex_unlock(&c->m);
     pthread_mutex_unlock(&c->tx_m);
     return sent;
+}
+
+void libp2p_net_ws_listener_stream_set_text(struct Libp2pV2Stream *stream, int text_mode) {
+    if (stream == NULL)
+        return;
+    struct ws_conn *c = (struct ws_conn *)stream->stream_context;
+    if (c == NULL)
+        return;
+    c->text_mode = text_mode ? 1 : 0;
 }
 
 static void ws_listen_stream_close(struct Libp2pV2Stream *stream) {
