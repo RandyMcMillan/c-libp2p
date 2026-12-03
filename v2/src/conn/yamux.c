@@ -366,6 +366,18 @@ static int yamux_discard_payload(struct YamuxSession* session, uint32_t length)
     return 1;
 }
 
+/* Process-wide v2 bandwidth totals (payload bytes served by yamux streams).
+ * Read by the daemon's stats/bw endpoint via libp2p_yamux_bw_totals (#42c). */
+static unsigned long long g_yamux_bytes_in = 0;
+static unsigned long long g_yamux_bytes_out = 0;
+
+void libp2p_yamux_bw_totals(unsigned long long* total_in, unsigned long long* total_out) {
+    if (total_in != NULL)
+        *total_in = __sync_fetch_and_add(&g_yamux_bytes_in, 0);
+    if (total_out != NULL)
+        *total_out = __sync_fetch_and_add(&g_yamux_bytes_out, 0);
+}
+
 static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned char* buf, size_t count) {
     if (stream == NULL || stream->stream_context == NULL)
         return -1;
@@ -405,6 +417,7 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
         return -1;
 
     ctx->send_window -= (uint32_t)count;
+    __sync_add_and_fetch(&g_yamux_bytes_out, (unsigned long long)count);
     return (ssize_t)count;
 }
 
@@ -425,6 +438,7 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
             size_t to_copy = count < avail ? count : avail;
             memcpy(buf, ctx->read_buffer + ctx->read_buffer_pos, to_copy);
             ctx->read_buffer_pos += to_copy;
+            __sync_add_and_fetch(&g_yamux_bytes_in, (unsigned long long)to_copy);
             DBG_SCOPE("yamux_read", "stream %u: served %zu/%zu avail (pos=%zu len=%zu)\n",
                       ctx->stream_id, to_copy, avail, ctx->read_buffer_pos, ctx->read_buffer_len);
             pthread_mutex_unlock(&ctx->buf_mutex);

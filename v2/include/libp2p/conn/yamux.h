@@ -6,7 +6,9 @@
 struct YamuxSession;
 
 struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int is_server);
-struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session);
+
+/* Process-wide v2 payload byte totals (stats/bw endpoint, #42c). */
+void libp2p_yamux_bw_totals(unsigned long long* total_in, unsigned long long* total_out);struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session);
 struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session);
 void libp2p_yamux_session_free(struct YamuxSession* session);
 
