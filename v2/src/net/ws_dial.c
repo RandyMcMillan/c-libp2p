@@ -31,6 +31,7 @@
 struct ws_dial_conn {
     struct lws_context *ctx;
     struct lws *wsi;
+    volatile int text_mode; /* LWS_WRITE_TEXT for spec-strict protocols (nostr) */
     pthread_t service_tid;
     volatile int service_stop;
 
@@ -70,7 +71,8 @@ static int ws_dial_drain(struct ws_dial_conn *c)
             return -1;
         }
         memcpy(&wbuf[LWS_PRE], c->tx + c->tx_sent, chunk);
-        int n = lws_write(c->wsi, &wbuf[LWS_PRE], chunk, LWS_WRITE_BINARY);
+        int n = lws_write(c->wsi, &wbuf[LWS_PRE], chunk,
+                          c->text_mode ? LWS_WRITE_TEXT : LWS_WRITE_BINARY);
         free(wbuf);
         if (n < 0) {
             c->closed = 1;
@@ -403,3 +405,11 @@ struct Libp2pV2Stream* libp2p_net_ws_dial(const char* ip_address, uint16_t port)
 }
 
 #endif
+
+/* Switch a dialed ws stream to text frames (nostr relays reject binary). */
+void libp2p_net_ws_stream_set_text(struct Libp2pV2Stream* stream, int text_mode) {
+    if (stream == NULL || stream->stream_context == NULL)
+        return;
+    struct ws_dial_conn *c = (struct ws_dial_conn *)stream->stream_context;
+    c->text_mode = text_mode ? 1 : 0;
+}
