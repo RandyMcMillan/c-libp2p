@@ -324,14 +324,15 @@ static ssize_t noise_stream_write(struct Libp2pV2Stream* stream, const unsigned 
 
 static void noise_stream_close(struct Libp2pV2Stream* stream) {
     if (!stream) return;
-    struct NoiseStreamContext* ctx = (struct NoiseStreamContext*)stream->stream_context;
-    if (ctx) {
-        pthread_mutex_destroy(&ctx->rw_mutex);
-        if (ctx->raw_stream)
-            ctx->raw_stream->close(ctx->raw_stream);
-        free(ctx);
-        stream->stream_context = NULL;
-    }
+    /* single-winner teardown — see tcp_stream_close */
+    struct NoiseStreamContext* ctx =
+        (struct NoiseStreamContext*)__sync_lock_test_and_set(&stream->stream_context, NULL);
+    if (ctx == NULL)
+        return;
+    pthread_mutex_destroy(&ctx->rw_mutex);
+    if (ctx->raw_stream)
+        ctx->raw_stream->close(ctx->raw_stream);
+    free(ctx);
     free(stream);
 }
 

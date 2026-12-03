@@ -90,14 +90,19 @@ static ssize_t tcp_stream_write(struct Libp2pV2Stream* stream, const unsigned ch
 static void tcp_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
-    struct tcp_stream_context* ctx = (struct tcp_stream_context*)stream->stream_context;
-    if (ctx != NULL) {
-        if (ctx->fd >= 0) {
-            close(ctx->fd);
-        }
-        free(ctx);
-        stream->stream_context = NULL;
+    /* Single-winner: concurrent teardown paths (peer GO_AWAY, reader error,
+     * supersede goaway) can all reach close on the same stream. The old
+     * check-then-free raced into double close(fd)+free — the double free is
+     * the malloc abort seen under peer churn, and the double close can hit
+     * a REUSED fd (it took down the daemon's listener socket). */
+    struct tcp_stream_context* ctx =
+        (struct tcp_stream_context*)__sync_lock_test_and_set(&stream->stream_context, NULL);
+    if (ctx == NULL)
+        return; /* another thread is tearing this stream down / already did */
+    if (ctx->fd >= 0) {
+        close(ctx->fd);
     }
+    free(ctx);
     free(stream);
 }
 

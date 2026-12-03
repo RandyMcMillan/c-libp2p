@@ -65,14 +65,15 @@ static void secio_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
 
-    if (stream->stream_context != NULL) {
-        struct SecioStreamContext* ctx = (struct SecioStreamContext*)stream->stream_context;
-        if (ctx->read_ctx != NULL) EVP_CIPHER_CTX_free(ctx->read_ctx);
-        if (ctx->write_ctx != NULL) EVP_CIPHER_CTX_free(ctx->write_ctx);
-        if (ctx->raw_stream != NULL) ctx->raw_stream->close(ctx->raw_stream);
-        free(ctx);
-        stream->stream_context = NULL;
-    }
+    /* single-winner teardown — see tcp_stream_close */
+    struct SecioStreamContext* ctx =
+        (struct SecioStreamContext*)__sync_lock_test_and_set(&stream->stream_context, NULL);
+    if (ctx == NULL)
+        return;
+    if (ctx->read_ctx != NULL) EVP_CIPHER_CTX_free(ctx->read_ctx);
+    if (ctx->write_ctx != NULL) EVP_CIPHER_CTX_free(ctx->write_ctx);
+    if (ctx->raw_stream != NULL) ctx->raw_stream->close(ctx->raw_stream);
+    free(ctx);
     free(stream);
 }
 

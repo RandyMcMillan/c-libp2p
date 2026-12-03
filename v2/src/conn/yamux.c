@@ -344,9 +344,12 @@ static int yamux_handle_control_frame(struct YamuxSession* session, const struct
     }
 
     if (hdr->type == YAMUX_TYPE_GO_AWAY) {
-        session->closed = 1;
-        if (session->underlying_stream)
-            session->underlying_stream->close(session->underlying_stream);
+        /* single-winner with goaway()/supersede — see tcp_stream_close */
+        if (!__sync_lock_test_and_set(&session->closed, 1)) {
+            if (session->underlying_stream)
+                session->underlying_stream->close(session->underlying_stream);
+            session->underlying_stream = NULL;
+        }
         return 0;
     }
 
@@ -459,8 +462,12 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
 
-    if (stream->stream_context != NULL) {
-        struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
+    /* single-winner teardown — see tcp_stream_close */
+    struct YamuxStreamContext* ctx =
+        (struct YamuxStreamContext*)__sync_lock_test_and_set(&stream->stream_context, NULL);
+    if (ctx == NULL)
+        return;
+    {
         struct YamuxSession* session = ctx->session;
         /* Send our FIN unless we already did (or the peer RST the stream) —
          * even when ctx->closed is set from the peer's FIN: a yamux stream
@@ -472,7 +479,6 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
         /* Do NOT free ctx here: the reader thread may hold this pointer
          * mid-frame (no lock across routing). Park it; the reader reaps. */
         yamux_park_stream(session, ctx);
-        stream->stream_context = NULL;
         yamux_session_release(session);
     }
     free(stream);
@@ -941,11 +947,15 @@ int libp2p_yamux_session_ping(struct YamuxSession* session)
 
 void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
 {
-    if (session == NULL || session->closed)
+    if (session == NULL)
+        return;
+    /* single-winner teardown: a supersede goaway can race the reader's
+     * GO_AWAY/error path; two closers mean double close(fd) — see
+     * tcp_stream_close */
+    if (__sync_lock_test_and_set(&session->closed, 1))
         return;
 
     yamux_send_header(session, YAMUX_TYPE_GO_AWAY, 0, 0, code);
-    session->closed = 1;
     if (session->underlying_stream) {
         session->underlying_stream->close(session->underlying_stream);
         session->underlying_stream = NULL;
