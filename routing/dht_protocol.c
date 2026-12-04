@@ -204,8 +204,6 @@ int libp2p_routing_dht_handle_ping(struct KademliaMessage* message, unsigned cha
  */
 int libp2p_routing_dht_handle_get_providers(struct Stream* stream, struct KademliaMessage* message, struct DhtContext* protocol_context,
 		unsigned char** results, size_t* results_size) {
-	unsigned char* peer_id = NULL;
-	int peer_id_size = 0;
 
 	// This shouldn't be needed, but just in case:
 	message->provider_peer_head = NULL;
@@ -219,40 +217,50 @@ int libp2p_routing_dht_handle_get_providers(struct Stream* stream, struct Kademl
 		libp2p_logger_debug("dht_protocol", "I can provide myself as a provider for this key.\n");
 		message->provider_peer_head = libp2p_utils_linked_list_new();
 		message->provider_peer_head->item = libp2p_peer_copy(libp2p_peerstore_get_local_peer(protocol_context->peer_store));
-	} else if (libp2p_providerstore_get(protocol_context->provider_store, (unsigned char*)message->key, message->key_size, &peer_id, &peer_id_size)) {
-		// Can I provide it because someone announced it earlier?
-		// we have a peer id, convert it to a peer object
-		struct Libp2pPeer* peer = libp2p_peerstore_get_peer(protocol_context->peer_store, peer_id, peer_id_size);
-		if (peer != NULL) {
-			libp2p_logger_debug("dht_protocol", "I can provide a provider for this key, because %s says he has it.\n", libp2p_peer_id_to_string(peer));
-			// add it to the message
+	} else {
+		/* return ALL announced providers for the key (kubo returns up to
+		 * 20). The previous first-match-only reply deadlocked the #51
+		 * rendezvous: the last provide hid the other node, so the side the
+		 * tie-break expected to dial never saw its peer — a ~50% gate
+		 * flake depending on provide order. */
+		int matched = 0;
+		struct ProviderStore* ps = protocol_context->provider_store;
+		for (int i = 0; ps != NULL && ps->provider_entries != NULL &&
+		     i < ps->provider_entries->total && matched < 20; i++) {
+			struct ProviderEntry* cur =
+				(struct ProviderEntry*)libp2p_utils_vector_get(ps->provider_entries, i);
+			if (cur == NULL || cur->hash_size != message->key_size ||
+			    memcmp(cur->hash, message->key, message->key_size) != 0)
+				continue;
+			struct Libp2pPeer* peer =
+				libp2p_peerstore_get_peer(protocol_context->peer_store, cur->peer_id, cur->peer_id_size);
+			if (peer == NULL)
+				continue;
 			if (message->provider_peer_head == NULL) {
 				message->provider_peer_head = libp2p_utils_linked_list_new();
 				message->provider_peer_head->item = libp2p_peer_copy(peer);
 			} else {
-
 				struct Libp2pLinkedList* current = message->provider_peer_head;
-				// find the last one in the list
-				while (current->next != NULL) {
+				while (current->next != NULL)
 					current = current->next;
-				}
-				// add to the list
 				current->next = libp2p_utils_linked_list_new();
 				current->next->item = libp2p_peer_copy(peer);
 			}
+			matched++;
 		}
-	} else {
-		size_t b58_size = 100;
-		uint8_t *b58key = (uint8_t *) malloc(b58_size);
-		if (!libp2p_crypto_encoding_base58_encode((unsigned char*)message->key, message->key_size, (unsigned char**)&b58key, &b58_size)) {
-			libp2p_logger_debug("dht_protocol", "I cannot provide a provider for this key.\n");
+		if (matched > 0) {
+			libp2p_logger_debug("dht_protocol", "I can provide %d provider(s) for this key.\n", matched);
 		} else {
-			libp2p_logger_debug("dht_protocol", "I cannot provide a provider for the key %s.\n", b58key);
+			size_t b58_size = 100;
+			uint8_t *b58key = (uint8_t *) malloc(b58_size);
+			if (!libp2p_crypto_encoding_base58_encode((unsigned char*)message->key, message->key_size, (unsigned char**)&b58key, &b58_size)) {
+				libp2p_logger_debug("dht_protocol", "I cannot provide a provider for this key.\n");
+			} else {
+				libp2p_logger_debug("dht_protocol", "I cannot provide a provider for the key %s.\n", b58key);
+			}
+			free(b58key);
 		}
-		free(b58key);
 	}
-	if (peer_id != NULL)
-		free(peer_id);
 
 	// Always return closer peers so the caller can continue its iterative lookup
 	libp2p_routing_dht_add_closer_peers(message, protocol_context->peer_store, (unsigned char*)message->key, message->key_size, 3);
