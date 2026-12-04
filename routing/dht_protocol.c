@@ -393,15 +393,36 @@ int libp2p_routing_dht_handle_get_value(struct Stream* stream, struct KademliaMe
 	size_t data_size = 0;
 	unsigned char* data = NULL;
 
-	// We need to get the data from the disk
-	if(!filestore->node_get((unsigned char*)message->key, message->key_size, (void**)&data, &data_size, filestore)) {
+	/* Records (IPNS "/ipns/<b58>" string keys) live in the DATASTORE —
+	 * handle_put_value stores them there — while content blocks live in the
+	 * filestore. The old filestore-only lookup missed every record and
+	 * returned SILENCE; kubo always answers (record or closerPeers), and a
+	 * silent server hangs the requester (#48.1 kad reply-leg). */
+	if (dht_context->datastore != NULL) {
+		struct DatastoreRecord* drec = NULL;
+		if (dht_context->datastore->datastore_get((unsigned char*)message->key, message->key_size, &drec, dht_context->datastore) &&
+		    drec != NULL && drec->value != NULL && drec->value_size > 0) {
+			data = (unsigned char*)malloc(drec->value_size);
+			if (data != NULL) {
+				memcpy(data, drec->value, drec->value_size);
+				data_size = drec->value_size;
+			}
+		}
+		if (drec != NULL)
+			libp2p_datastore_record_free(drec);
+	}
+	if (data == NULL && !filestore->node_get((unsigned char*)message->key, message->key_size, (void**)&data, &data_size, filestore)) {
 		size_t sz = 100;
 		unsigned char key[sz];
 		memset(key, 0, sz);
 		unsigned char* ptr = &key[0];
 		libp2p_crypto_encoding_base58_encode((unsigned char*)message->key, message->key_size, &ptr, &sz);
-		DBG_SCOPE("dht_serve", "handle_get_value: no local value for key %s\n", key);
-		libp2p_logger_debug("dht_protocol", "handle_get_value: Unable to get key %s from filestore.\n", key);
+		DBG_SCOPE("dht_serve", "handle_get_value: no local value for key %s — replying with closer peers\n", key);
+		libp2p_logger_debug("dht_protocol", "handle_get_value: Unable to get key %s from datastore/filestore.\n", key);
+		/* kubo behavior: a miss still gets a reply (closer peers, no record)
+		 * — silence hangs the requester */
+		if (libp2p_routing_dht_protobuf_message(message, result_buffer, result_buffer_size))
+			return 1;
 		return 0;
 	}
 
