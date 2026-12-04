@@ -159,6 +159,14 @@ static int yamux_read_full(struct Libp2pV2Stream* stream, unsigned char* buf, si
 static int yamux_send_header_unlocked(struct YamuxSession* session, uint8_t type, uint16_t flags,
                                       uint32_t stream_id, uint32_t length)
 {
+    /* teardown (supersede/GO_AWAY) NULLs underlying_stream; senders must
+     * fail cleanly instead of dereferencing it — ASan-caught BUS error
+     * from the bitswap thread opening a stream on a superseded session
+     * (#50 family). The teardown takes write_mutex around the NULLing so
+     * this check is race-free. */
+    struct Libp2pV2Stream* us = session->underlying_stream;
+    if (session->closed || us == NULL)
+        return 0;
     struct YamuxHeader hdr;
     hdr.version = YAMUX_VERSION;
     hdr.type = type;
@@ -166,7 +174,7 @@ static int yamux_send_header_unlocked(struct YamuxSession* session, uint8_t type
     hdr.stream_id = htonl(stream_id);
     hdr.length = htonl(length);
 
-    ssize_t ret = session->underlying_stream->write(session->underlying_stream,
+    ssize_t ret = us->write(us,
                                                     (const unsigned char*)&hdr, sizeof(hdr));
     return ret == (ssize_t)sizeof(hdr);
 }
@@ -183,7 +191,13 @@ static int yamux_send_header(struct YamuxSession* session, uint8_t type, uint16_
 
 static int yamux_read_header(struct YamuxSession* session, struct YamuxHeader* hdr)
 {
-    if (!yamux_read_full(session->underlying_stream, (unsigned char*)hdr, sizeof(*hdr)))
+    /* the supersede/goaway teardown NULLs underlying_stream from another
+     * thread (single-winner CAS); the reader's next iteration must not
+     * deref it — ASan-caught SEGV at 0x8 (#50, provide-path dial churn) */
+    struct Libp2pV2Stream* s = session->underlying_stream;
+    if (s == NULL)
+        return 0;
+    if (!yamux_read_full(s, (unsigned char*)hdr, sizeof(*hdr)))
         return 0;
     hdr->flags = ntohs(hdr->flags);
     hdr->stream_id = ntohl(hdr->stream_id);
@@ -344,11 +358,16 @@ static int yamux_handle_control_frame(struct YamuxSession* session, const struct
     }
 
     if (hdr->type == YAMUX_TYPE_GO_AWAY) {
-        /* single-winner with goaway()/supersede — see tcp_stream_close */
+        /* single-winner with goaway()/supersede — see tcp_stream_close;
+         * the close+NULL run under write_mutex so concurrent senders
+         * (guarded in yamux_send_header_unlocked) never see a freed
+         * stream (#50 family) */
         if (!__sync_lock_test_and_set(&session->closed, 1)) {
+            pthread_mutex_lock(&session->write_mutex);
             if (session->underlying_stream)
                 session->underlying_stream->close(session->underlying_stream);
             session->underlying_stream = NULL;
+            pthread_mutex_unlock(&session->write_mutex);
         }
         return 0;
     }
@@ -522,7 +541,7 @@ static void* yamux_server_reader(void* arg) {
     libp2p_v2_logger_info("yamux", "reader started for session %p\n", (void*)session);
 
     for (;;) {
-        if (session->reader_stop)
+        if (session->reader_stop || session->closed)
             break;
 
         /* Free streams closed since the last frame: here (and only here,
@@ -949,17 +968,23 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
 {
     if (session == NULL)
         return;
+    /* send BEFORE the closed CAS: yamux_send_header_unlocked now refuses
+     * to write on a closed session (#50 guard), and the GO_AWAY frame is
+     * the whole point of this call. A duplicate GO_AWAY from a racing
+     * closer is harmless; the CAS below still picks the single closer. */
+    yamux_send_header(session, YAMUX_TYPE_GO_AWAY, 0, 0, code);
     /* single-winner teardown: a supersede goaway can race the reader's
      * GO_AWAY/error path; two closers mean double close(fd) — see
-     * tcp_stream_close */
+     * tcp_stream_close. close+NULL under write_mutex so guarded senders
+     * never dereference a freed stream. */
     if (__sync_lock_test_and_set(&session->closed, 1))
         return;
-
-    yamux_send_header(session, YAMUX_TYPE_GO_AWAY, 0, 0, code);
+    pthread_mutex_lock(&session->write_mutex);
     if (session->underlying_stream) {
         session->underlying_stream->close(session->underlying_stream);
         session->underlying_stream = NULL;
     }
+    pthread_mutex_unlock(&session->write_mutex);
 }
 
 void libp2p_yamux_session_free(struct YamuxSession* session) {

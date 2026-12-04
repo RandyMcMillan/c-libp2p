@@ -120,12 +120,19 @@ struct Libp2pPeer* libp2p_peer_copy(const struct Libp2pPeer* in) {
 	if (out != NULL) {
 		out->is_local = in->is_local;
 		out->id_size = in->id_size;
-		out->id = malloc(in->id_size);
+		/* +1 and terminate: consumers (libp2p_peer_protobuf_encode ->
+		 * base58_decode -> strlen) treat id as a C string; the bare
+		 * id_size copy left it unterminated and strlen ran off the
+		 * allocation — ASan-caught heap overread on the provide path,
+		 * and with scrambled heap bytes a huge strlen -> oversized
+		 * base58 workspace -> the #50 corruption. */
+		out->id = malloc(in->id_size + 1);
 		if (out->id == NULL) {
 			libp2p_peer_free(out);
 			return NULL;
 		}
 		memcpy(out->id, in->id, in->id_size);
+		out->id[in->id_size] = 0;
 		out->connection_type = in->connection_type;
 		// loop through the addresses
 		struct Libp2pLinkedList* current_in = in->addr_head;

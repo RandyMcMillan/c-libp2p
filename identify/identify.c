@@ -301,20 +301,35 @@ int libp2p_identify_protobuf_decode(const unsigned char* in, size_t in_size, Ide
 				break;
 			default: // XXX_unrecognized
 				// create a comma-separated string of each unrecognized item.
+				{
+				/* bytes_read from protobuf_decode_string INCLUDES the varint
+				 * prefix; the old code sized/copied by that total — a 1-2
+				 * byte overread of `item`, AND the accumulator was left
+				 * WITHOUT a NUL terminator, so the next round's strlen()
+				 * ran off the allocation and the comma/memcpy wrote into
+				 * arbitrary heap: the #50 daemon killer, triggered by any
+				 * peer whose identify carries two unrecognized fields
+				 * (modern kubo sends signedPeerRecord; forks send more). */
+				size_t varint_len = 0;
+				size_t payload_len = varint_decode(&in[pos], in_size - pos, &varint_len);
 				if (!protobuf_decode_string(&in[pos], in_size - pos, (char**)&(item), &bytes_read))
 					goto exit;
+				if (payload_len + varint_len != bytes_read)
+					payload_len = bytes_read > varint_len ? bytes_read - varint_len : 0;
 				count = 0;
 				if ((*out)->XXX_unrecognized) {
 					count = strlen((*out)->XXX_unrecognized);
-					(*out)->XXX_unrecognized[count++] = ','; // null terminator is now a comma.
+					(*out)->XXX_unrecognized[count++] = ','; // overwrite the NUL; realloc below re-makes room
 				}
-				(*out)->XXX_unrecognized = realloc((*out)->XXX_unrecognized, count + bytes_read);
+				(*out)->XXX_unrecognized = realloc((*out)->XXX_unrecognized, count + payload_len + 1);
 				if (!(*out)->XXX_unrecognized)
 					goto exit;
-				// append after the comma.
-				memcpy((*out)->XXX_unrecognized+count, item, bytes_read);
+				// append after the comma, NUL-terminated
+				memcpy((*out)->XXX_unrecognized+count, item, payload_len);
+				(*out)->XXX_unrecognized[count + payload_len] = '\0';
 				free(item);
 				pos += bytes_read;
+				}
 				break;
 		}
 	}
