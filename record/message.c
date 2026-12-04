@@ -133,14 +133,14 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 	if (retVal == 0)
 		return 0;
 	*bytes_written += bytes_used;
-	// field 2
+	// field 8 (go kad pb: key = 8; field 2 is the deprecated varint clusterLevel)
 	if (in->key != NULL) {
-		retVal = protobuf_encode_length_delimited(2, WIRETYPE_LENGTH_DELIMITED, in->key, in->key_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(8, WIRETYPE_LENGTH_DELIMITED, in->key, in->key_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 	}
-	// field 3
+	// field 9 (go kad pb: record = 9)
 	if (in->record != NULL) {
 		protobuf_size = libp2p_record_protobuf_encode_size(in->record);
 		protobuf = (unsigned char*) malloc(protobuf_size);
@@ -148,13 +148,13 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(protobuf);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(3, WIRETYPE_LENGTH_DELIMITED, (char*)protobuf, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(9, WIRETYPE_LENGTH_DELIMITED, (char*)protobuf, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(protobuf);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 	}
-	// field 8 (repeated)
+	// field 10 (repeated; go kad pb: closestPeers = 10)
 	struct Libp2pLinkedList* current = in->closer_peer_head;
 	while (current != NULL) {
 		struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
@@ -166,14 +166,14 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(peer_buffer);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(8, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(10, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(peer_buffer);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 		current = current->next;
 	}
-	// field 9 (repeated)
+	// field 11 (repeated; go kad pb: providerPeers = 11)
 	current = in->provider_peer_head;
 	while (current != NULL) {
 		struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
@@ -185,7 +185,7 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(peer_buffer);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(9, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(11, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(peer_buffer);
 		if (retVal == 0)
 			return 0;
@@ -226,7 +226,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 			goto exit;
 		}
 		pos += bytes_read;
-		if (field_no < 1 || field_no > 10)
+		if (field_no < 1 || field_no > 11)
 			goto exit;
 		switch(field_no) {
 			case (1): // message type
@@ -234,12 +234,12 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 					goto exit;
 				pos += bytes_read;
 				break;
-			case (2): // key
+			case (8): // key (go kad pb: key = 8)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&ptr->key, &ptr->key_size, &bytes_read))
 					goto exit;
 				pos += bytes_read;
 				break;
-			case (3): // record
+			case (9): // record (go kad pb: record = 9)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a record
@@ -252,7 +252,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				buffer = NULL;
 				pos += bytes_read;
 				break;
-			case (8): // closer peers
+			case (10): // closer peers (go kad pb: closestPeers = 10)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a peer
@@ -271,7 +271,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				last_closer = current_item;
 				pos += bytes_read;
 				break;
-			case (9): // provider peers
+			case (11): // provider peers (go kad pb: providerPeers = 11)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a peer
@@ -292,7 +292,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				last_provider = current_item;
 				pos += bytes_read;
 				break;
-			case (10): // cluster level raw
+			case (2): // clusterLevel (deprecated varint at field 2 in go's kad pb)
 				if (!protobuf_decode_varint(&in[pos], in_size - pos, (long long unsigned int*)&ptr->cluster_level_raw , &bytes_read))
 					goto exit;
 				pos += bytes_read;

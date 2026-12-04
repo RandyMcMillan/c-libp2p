@@ -102,16 +102,22 @@ int libp2p_crypto_encoding_base58_decode(const char* b58, size_t base58_size, un
 		*(binu++) = (outi[j] >> 0) & 0xff;
 	}
 	
-	// Count canonical base58 byte count
+	// Compact to the front: the emit above left the big-endian value
+	// RIGHT-aligned in a word-padded buffer; the old code only adjusted the
+	// reported size, so any input whose decode_size estimate exceeded the
+	// true byte count (e.g. base58 peer ids with a leading '1' — every
+	// ed25519 "12D3Koo…") came back shifted with its tail truncated.
+	// Output = zerocount zero bytes (the leading '1's) + the significant
+	// bytes, contiguous from *bin.
 	binu = *bin;
-	for (i = 0; i < binsz; ++i) {
-		if (binu[i]) {
-			break;
-		}
-		--*binszp;
-	}
-	*binszp += zerocount;
-	
+	size_t first = 0;
+	while (first < binsz && binu[first] == 0)
+		first++;
+	size_t significant = binsz - first;
+	memmove(binu + zerocount, binu + first, significant);
+	memset(binu, 0x00, zerocount);
+	*binszp = zerocount + significant;
+
 	memset(outi, 0, outisz * sizeof(*outi));
 	return 1;
 }

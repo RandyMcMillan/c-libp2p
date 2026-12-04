@@ -96,21 +96,15 @@ int libp2p_record_protobuf_encode(const struct Libp2pRecord* in, unsigned char* 
 	if (retVal == 0)
 		return 0;
 	*bytes_written += bytes_used;
-	// field 3
-	retVal = protobuf_encode_length_delimited(3, WIRETYPE_LENGTH_DELIMITED, in->author, in->author_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
-	if (retVal == 0)
-		return 0;
-	*bytes_written += bytes_used;
-	// field 4
-	retVal = protobuf_encode_length_delimited(4, WIRETYPE_LENGTH_DELIMITED, (char*)in->signature, in->signature_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
-	if (retVal == 0)
-		return 0;
-	*bytes_written += bytes_used;
-	// field 5
-	retVal = protobuf_encode_length_delimited(5, WIRETYPE_LENGTH_DELIMITED, in->time_received, in->time_received_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
-	if (retVal == 0)
-		return 0;
-	*bytes_written += bytes_used;
+	/* go's Record proto has NO author(3)/signature(4) — 3 is the deprecated
+	 * expiration string and unknown fields can fail kubo's unmarshal; the
+	 * IPNS signature lives INSIDE the value. Only timeReceived(5) remains. */
+	if (in->time_received != NULL && in->time_received_size > 0) {
+		retVal = protobuf_encode_length_delimited(5, WIRETYPE_LENGTH_DELIMITED, in->time_received, in->time_received_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		if (retVal == 0)
+			return 0;
+		*bytes_written += bytes_used;
+	}
 	return 1;
 }
 
