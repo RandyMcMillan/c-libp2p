@@ -243,8 +243,13 @@ int libp2p_peer_protobuf_encode(struct Libp2pPeer* in, unsigned char* buffer, si
 	    (in->id[0] == 'Q' || in->id[0] == '1') && memchr(in->id, 0, in->id_size) == NULL) {
 		unsigned char* tmp = raw_id;
 		size_t raw_len = sizeof(raw_id);
-		if (multiaddr_encoding_base58_decode(in->id, in->id_size, &tmp, &raw_len) && raw_len > 0) {
-			wire_id = raw_id;
+		if (multiaddr_encoding_base58_decode(in->id, in->id_size, &tmp, &raw_len) && raw_len > 0 && raw_len <= sizeof(raw_id)) {
+			/* the decoder RIGHT-ALIGNS the canonical bytes at the END of
+			 * the buffer and only shrinks the length — it never advances
+			 * the pointer (wire-level verified: reading from the start
+			 * put 30 zero bytes + a 4-byte id prefix on the wire,
+			 * corrupting every provider record; the #51 gate caught it) */
+			wire_id = raw_id + (sizeof(raw_id) - raw_len);
 			wire_id_size = raw_len;
 		}
 	}
@@ -332,7 +337,12 @@ int libp2p_peer_protobuf_decode(unsigned char* in, size_t in_size, struct Libp2p
 								goto exit;
 							memcpy(ptr->id, b58buf, b58len);
 							ptr->id[b58len] = 0;
-							ptr->id_size = b58len;
+							/* b58len INCLUDES the NUL; id_size must be the
+							 * string length (peerstore convention) or a
+							 * re-encode sees the NUL inside id_size, skips
+							 * the base58->raw conversion, and puts the
+							 * STRING bytes on the wire (#51 gate) */
+							ptr->id_size = b58len - 1;
 						}
 					}
 				}
