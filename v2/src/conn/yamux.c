@@ -536,7 +536,12 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         session->is_server = is_server;
         session->next_stream_id = is_server ? 2 : 1;
         session->closed = 0;
-        session->ping_seq = 1;
+        /* go-yamux ping parity: the low bit identifies the SENDER (client
+         * pings odd, server pings even); a peer treats a wrong-parity PING
+         * as an ACK and never responds. Step by 2 from the parity-correct
+         * start or every second keepalive ping times out against kubo and
+         * tears down a healthy session (#6 keepalive regression). */
+        session->ping_seq = is_server ? 2 : 1;
         session->pending_inbound = NULL;
         pthread_mutex_init(&session->pending_mutex, NULL);
         pthread_cond_init(&session->pending_cond, NULL);
@@ -974,7 +979,8 @@ int libp2p_yamux_session_ping(struct YamuxSession* session)
     pthread_mutex_lock(&session->ping_call_mutex);
 
     pthread_mutex_lock(&session->ping_mutex);
-    uint32_t value = session->ping_seq++;
+    uint32_t value = session->ping_seq;
+    session->ping_seq += 2; /* keep the sender parity bit (go-yamux) */
     session->ping_pending = 1;
     pthread_mutex_unlock(&session->ping_mutex);
 

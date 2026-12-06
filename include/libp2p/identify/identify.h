@@ -18,7 +18,11 @@ typedef struct {
         // oservedAddr is the multiaddr of the remote endpoint that the sender node perceives
         // this is useful information to convey to the other side, as it helps the remote endpoint
         // determine whether its connection to the local peer goes through NAT.
+        // NOTE: binary multiaddr bytes — may contain 0x00 octets (e.g. any
+        // 127.x/10.x address). ObservedAddrLength is authoritative; strlen
+        // truncates (#14: loopback observed addrs silently vanished).
         char *ObservedAddr;
+        size_t ObservedAddrLength;
         // protocolVersion determines compatibility between peers
         char *ProtocolVersion;
         // agentVersion is like a UserAgent string in browsers, or client version in bittorrent

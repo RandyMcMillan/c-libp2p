@@ -104,6 +104,7 @@ Identify* libp2p_identify_new() {
                 out->ListenAddrs = NULL;
                 out->Protocols = NULL;
                 out->ObservedAddr = NULL;
+                out->ObservedAddrLength = 0;
                 out->ProtocolVersion = IDENTIFY_PROTOCOL_VERSION;
                 out->AgentVersion = IDENTIFY_AGENT_VERSION;
                 out->XXX_unrecognized = NULL;
@@ -284,11 +285,16 @@ int libp2p_identify_protobuf_decode(const unsigned char* in, size_t in_size, Ide
 					goto exit;
 				pos += bytes_read;
 				break;
-			case (4): // ObservedAddr
+			case (4): { // ObservedAddr (binary multiaddr — capture the wire
+				// length; strlen truncates on 0x00 octets, #14)
+				size_t len_bytes = 0;
+				unsigned long long payload_len = varint_decode(&in[pos], (int)(in_size - pos), &len_bytes);
 				if (!protobuf_decode_string(&in[pos], in_size - pos, (char**)&((*out)->ObservedAddr), &bytes_read))
 					goto exit;
+				(*out)->ObservedAddrLength = (size_t)payload_len;
 				pos += bytes_read;
 				break;
+			}
 			case (5): // ProtocolVersion
 				if (!protobuf_decode_string(&in[pos], in_size - pos, (char**)&((*out)->ProtocolVersion), &bytes_read))
 					goto exit;
