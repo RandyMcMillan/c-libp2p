@@ -86,6 +86,18 @@ struct YamuxSession {
     pthread_cond_t ping_cond;
     uint32_t ping_last_ack;
     int ping_pending;
+    /* Whole-call ping serialization: the ack slot is single-valued, so two
+     * overlapping pings (keepalive vs user) could each overwrite the ack
+     * the other waits for — serialize callers instead. */
+    pthread_mutex_t ping_call_mutex;
+    /* Keepalive (#6): optional per-session thread pinging on an interval;
+     * a failed ping means the peer is gone — goaway so the owner re-dials.
+     * The thread holds its own session reference; session_free signals the
+     * stop flag before dropping the owner's reference. */
+    pthread_t keepalive_tid;
+    int keepalive_started;
+    volatile int keepalive_stop;
+    uint32_t keepalive_interval_ms;
 };
 
 static void yamux_session_acquire(struct YamuxSession* session) {
@@ -100,6 +112,16 @@ static void yamux_session_release(struct YamuxSession* session) {
         return;
     if (__sync_sub_and_fetch(&session->ref_count, 1) > 0)
         return;
+    /* The keepalive thread holds its own reference, so if we are the final
+     * release the thread has already exited (or is exiting right now on
+     * another CPU) — join it unless we ARE it. */
+    if (session->keepalive_started) {
+        if (pthread_equal(pthread_self(), session->keepalive_tid))
+            pthread_detach(session->keepalive_tid);
+        else
+            pthread_join(session->keepalive_tid, NULL);
+        session->keepalive_started = 0;
+    }
     if (session->underlying_stream != NULL && !session->closed)
         session->underlying_stream->close(session->underlying_stream);
     /* Reader has exited (it holds its own session reference), so parked
@@ -118,6 +140,7 @@ static void yamux_session_release(struct YamuxSession* session) {
     pthread_mutex_destroy(&session->write_mutex);
     pthread_mutex_destroy(&session->ping_mutex);
     pthread_cond_destroy(&session->ping_cond);
+    pthread_mutex_destroy(&session->ping_call_mutex);
     free(session);
 }
 
@@ -527,6 +550,10 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         pthread_cond_init(&session->ping_cond, NULL);
         session->ping_last_ack = 0;
         session->ping_pending = 0;
+        pthread_mutex_init(&session->ping_call_mutex, NULL);
+        session->keepalive_started = 0;
+        session->keepalive_stop = 0;
+        session->keepalive_interval_ms = 0;
     }
     return session;
 }
@@ -938,17 +965,23 @@ int libp2p_yamux_session_ping(struct YamuxSession* session)
 
     /* The session reader owns the wire; it records PING-ACKs and signals
      * ping_cond.  We only send the PING and wait (timed, so a lost ACK
-     * fails the test instead of hanging the suite). */
+     * fails the test instead of hanging the suite). The whole call is
+     * serialized: the ack slot holds ONE value, so overlapping pings
+     * (keepalive vs user) could steal each other's ack. */
     if (!yamux_ensure_reader(session))
         return 0;
+
+    pthread_mutex_lock(&session->ping_call_mutex);
 
     pthread_mutex_lock(&session->ping_mutex);
     uint32_t value = session->ping_seq++;
     session->ping_pending = 1;
     pthread_mutex_unlock(&session->ping_mutex);
 
-    if (!yamux_send_header(session, YAMUX_TYPE_PING, 0, 0, value))
+    if (!yamux_send_header(session, YAMUX_TYPE_PING, 0, 0, value)) {
+        pthread_mutex_unlock(&session->ping_call_mutex);
         return 0;
+    }
 
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -961,7 +994,56 @@ int libp2p_yamux_session_ping(struct YamuxSession* session)
     }
     int ok = (session->ping_last_ack == value);
     pthread_mutex_unlock(&session->ping_mutex);
+    pthread_mutex_unlock(&session->ping_call_mutex);
     return ok;
+}
+
+/* Keepalive worker (#6): ping every interval; a failed ping means the peer
+ * is gone (NAT table drop, dead relay) — goaway so the session tears down
+ * and the owner's re-dial logic takes over. Sleeps in 100ms slices so
+ * stop/close is prompt. */
+static void* yamux_keepalive_main(void* arg)
+{
+    struct YamuxSession* session = (struct YamuxSession*)arg;
+    uint32_t waited = 0;
+    while (!session->keepalive_stop && !session->closed) {
+        usleep(100 * 1000);
+        if (session->keepalive_stop || session->closed)
+            break;
+        waited += 100;
+        if (waited < session->keepalive_interval_ms)
+            continue;
+        waited = 0;
+        if (!libp2p_yamux_session_ping(session)) {
+            if (!session->closed)
+                libp2p_yamux_session_goaway(session, 0);
+            break;
+        }
+    }
+    yamux_session_release(session); /* the thread's own reference */
+    return NULL;
+}
+
+int libp2p_yamux_session_is_closed(struct YamuxSession* session)
+{
+    return session == NULL || session->closed;
+}
+
+int libp2p_yamux_session_start_keepalive(struct YamuxSession* session, uint32_t interval_ms)
+{
+    if (session == NULL || session->closed || interval_ms < 100)
+        return 0;
+    if (session->keepalive_started)
+        return 1;
+    session->keepalive_interval_ms = interval_ms;
+    session->keepalive_stop = 0;
+    yamux_session_acquire(session);
+    if (pthread_create(&session->keepalive_tid, NULL, yamux_keepalive_main, session) != 0) {
+        yamux_session_release(session);
+        return 0;
+    }
+    session->keepalive_started = 1;
+    return 1;
 }
 
 void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
@@ -988,6 +1070,11 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
 }
 
 void libp2p_yamux_session_free(struct YamuxSession* session) {
+    /* Stop the keepalive BEFORE dropping the owner's reference: the thread
+     * holds its own ref, so the final release (and its join) can only run
+     * once the thread has seen the flag and exited. */
+    if (session != NULL && session->keepalive_started)
+        session->keepalive_stop = 1;
     /* Drop the owner's reference; the struct survives until every accepted
      * or opened stream has also been closed. */
     yamux_session_release(session);

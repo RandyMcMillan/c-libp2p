@@ -23,4 +23,19 @@ int libp2p_yamux_session_ping(struct YamuxSession* session);
  */
 void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code);
 
+/**
+ * Start a keepalive thread that pings the peer every interval_ms (#6;
+ * go-yamux KeepAlive analogue — kubo runs this by default). A failed ping
+ * tears the session down (goaway) so the owner's re-dial logic engages.
+ * The thread stops automatically on session_free/close. interval_ms >= 100.
+ * @return 1 on success (or already running), 0 on failure.
+ */
+int libp2p_yamux_session_start_keepalive(struct YamuxSession* session, uint32_t interval_ms);
+
+/**
+ * Nonzero once the session is closed (goaway, peer GO_AWAY, fatal read).
+ * Lets session registries evict corpses instead of serving them (#6).
+ */
+int libp2p_yamux_session_is_closed(struct YamuxSession* session);
+
 #endif /* LIBP2P_CONN_YAMUX_H */
