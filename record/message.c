@@ -133,14 +133,14 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 	if (retVal == 0)
 		return 0;
 	*bytes_written += bytes_used;
-	// field 8 (go kad pb: key = 8; field 2 is the deprecated varint clusterLevel)
+	// field 2 (go kad pb v0.42: key = 2)
 	if (in->key != NULL) {
-		retVal = protobuf_encode_length_delimited(8, WIRETYPE_LENGTH_DELIMITED, in->key, in->key_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(2, WIRETYPE_LENGTH_DELIMITED, in->key, in->key_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 	}
-	// field 9 (go kad pb: record = 9)
+	// field 3 (go kad pb v0.42: record = 3)
 	if (in->record != NULL) {
 		protobuf_size = libp2p_record_protobuf_encode_size(in->record);
 		protobuf = (unsigned char*) malloc(protobuf_size);
@@ -148,13 +148,13 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(protobuf);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(9, WIRETYPE_LENGTH_DELIMITED, (char*)protobuf, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(3, WIRETYPE_LENGTH_DELIMITED, (char*)protobuf, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(protobuf);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 	}
-	// field 10 (repeated; go kad pb: closestPeers = 10)
+	// field 8 (repeated; go kad pb v0.42: closerPeers = 8)
 	struct Libp2pLinkedList* current = in->closer_peer_head;
 	while (current != NULL) {
 		struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
@@ -166,14 +166,14 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(peer_buffer);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(10, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(8, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(peer_buffer);
 		if (retVal == 0)
 			return 0;
 		*bytes_written += bytes_used;
 		current = current->next;
 	}
-	// field 11 (repeated; go kad pb: providerPeers = 11)
+	// field 9 (repeated; go kad pb v0.42: providerPeers = 9)
 	current = in->provider_peer_head;
 	while (current != NULL) {
 		struct Libp2pPeer* peer = (struct Libp2pPeer*)current->item;
@@ -185,7 +185,7 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 			free(peer_buffer);
 			return 0;
 		}
-		retVal = protobuf_encode_length_delimited(11, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
+		retVal = protobuf_encode_length_delimited(9, WIRETYPE_LENGTH_DELIMITED, (char*)peer_buffer, protobuf_size, &buffer[*bytes_written], max_buffer_size - *bytes_written, &bytes_used);
 		free(peer_buffer);
 		if (retVal == 0)
 			return 0;
@@ -226,7 +226,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 			goto exit;
 		}
 		pos += bytes_read;
-		if (field_no < 1 || field_no > 11)
+		if (field_no < 1)
 			goto exit;
 		switch(field_no) {
 			case (1): // message type
@@ -234,12 +234,12 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 					goto exit;
 				pos += bytes_read;
 				break;
-			case (8): // key (go kad pb: key = 8)
+			case (2): // key (go kad pb v0.42: key = 2)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&ptr->key, &ptr->key_size, &bytes_read))
 					goto exit;
 				pos += bytes_read;
 				break;
-			case (9): // record (go kad pb: record = 9)
+			case (3): // record (go kad pb v0.42: record = 3)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a record
@@ -252,7 +252,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				buffer = NULL;
 				pos += bytes_read;
 				break;
-			case (10): // closer peers (go kad pb: closestPeers = 10)
+			case (8): // closer peers (go kad pb v0.42: closerPeers = 8)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a peer
@@ -271,7 +271,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				last_closer = current_item;
 				pos += bytes_read;
 				break;
-			case (11): // provider peers (go kad pb: providerPeers = 11)
+			case (9): // provider peers (go kad pb v0.42: providerPeers = 9)
 				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
 				// turn this back into a peer
@@ -292,8 +292,34 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				last_provider = current_item;
 				pos += bytes_read;
 				break;
-			case (2): // clusterLevel (deprecated varint at field 2 in go's kad pb)
-				if (!protobuf_decode_varint(&in[pos], in_size - pos, (long long unsigned int*)&ptr->cluster_level_raw , &bytes_read))
+			case (10): { // clusterLevelRaw (varint; go kad pb v0.42) — our own
+				// encoder always emits it; the old switch had no case for it
+				// and the missing pos advance failed EVERY decode (#11 chain
+				// regression: peers could not read each other's queries).
+				unsigned long long clDummy;
+				if (!protobuf_decode_varint(&in[pos], in_size - pos, &clDummy, &bytes_read))
+					goto exit;
+				pos += bytes_read;
+				break;
+			}
+			default: // skip unknown fields by wire type (protobuf rule)
+				if (field_type == WIRETYPE_VARINT) {
+					unsigned long long dummy;
+					if (!protobuf_decode_varint(&in[pos], in_size - pos, &dummy, &bytes_read))
+						goto exit;
+				} else if (field_type == WIRETYPE_LENGTH_DELIMITED) {
+					if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
+						goto exit;
+					free(buffer);
+					buffer = NULL;
+				} else if (field_type == WIRETYPE_64BIT) {
+					bytes_read = 8;
+				} else if (field_type == WIRETYPE_32BIT) {
+					bytes_read = 4;
+				} else {
+					goto exit;
+				}
+				if (pos + bytes_read > in_size)
 					goto exit;
 				pos += bytes_read;
 				break;
