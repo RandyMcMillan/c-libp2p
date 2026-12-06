@@ -19,7 +19,16 @@ LINKER_FLAGS = $(ROOT)/c-multiaddr/libmultiaddr.a $(ROOT)/c-multihash/libmultiha
 all: test
 
 link: compile
+ifeq ($(shell uname -s),Darwin)
+	# /usr/bin/libtool flattens the nested c-multiaddr/c-multihash archives
+	# into real members; plain `ar rcs` stores them as archive-inside-archive
+	# members, which the arm64 Xcode ld tolerates but the macos-15-intel
+	# toolchain rejects ("archive member 'libmultiaddr.a' not a mach-o file",
+	# v0.2.3 Intel leg).
+	/usr/bin/libtool -static -o libp2p.a $(OBJS) $(LINKER_FLAGS)
+else
 	$(AR) rcs libp2p.a $(OBJS) $(LINKER_FLAGS)
+endif
 #ifdef SHARED
 ifeq ($(shell uname -s),Darwin)
 	gcc -dynamiclib -Wl,-install_name,@rpath/libp2p.dylib -o libp2p.dylib $(OBJS) $(LINKER_FLAGS)

@@ -43,6 +43,12 @@ char* libp2p_v2_logger_drain(void) {
     return out;
 }
 
+static FILE* v2_log_stream = NULL;
+
+void libp2p_v2_logger_set_stream(void* stream) {
+    v2_log_stream = (FILE*)stream;
+}
+
 static void log_message(const char* level, const char* subsystem, const char* format, va_list args) {
     time_t now = time(NULL);
     struct tm* tm_info = localtime(&now);
@@ -51,10 +57,11 @@ static void log_message(const char* level, const char* subsystem, const char* fo
 
     va_list copy;
     va_copy(copy, args);
-    printf("[%s] [%s] [%s]: ", timestamp, level, subsystem);
-    vprintf(format, args);
-    printf("\n");
-    fflush(stdout);
+    FILE* out = v2_log_stream ? v2_log_stream : stdout;
+    fprintf(out, "[%s] [%s] [%s]: ", timestamp, level, subsystem);
+    vfprintf(out, format, args);
+    fprintf(out, "\n");
+    fflush(out);
 
     /* ring copy (truncated at 2KB per line; stdout above stays unbounded) */
     char body[2048];
