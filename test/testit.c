@@ -124,6 +124,7 @@ int build_test_collection() {
 	add_test("test_dcutr_connect_roundtrip", test_dcutr_connect_roundtrip,1);
 	add_test("test_yamux_v2_server_push", test_yamux_v2_server_push,1);
 	add_test("test_yamux_v2_server_push_noise", test_yamux_v2_server_push_noise,1);
+	add_test("test_yamux_v2_server_push_noise_ed25519", test_yamux_v2_server_push_noise_ed25519,1);
 	add_test("test_ephemeral_key_generate", test_ephemeral_key_generate,1);
 	add_test("test_ephemeral_key_sign", test_ephemeral_key_sign,1);
 	add_test("test_dialer_new", test_dialer_new,1);

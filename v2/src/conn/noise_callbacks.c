@@ -5,22 +5,35 @@
 #include "libp2p/conn/noise.h"
 #include "libp2p/crypto/rsa.h"
 #include "libp2p/crypto/key.h"
+#include "libp2p/crypto/identity_key.h"
 #include "libp2p/utils/logger.h"
 #include "libp2p/crypto/verify.h"
 
 #define NOISE_SIG_PREFIX "noise-libp2p-static-key:"
 #define NOISE_SIG_PREFIX_LEN 24
 
+/* private_key is a struct Libp2pIdentityKey* (type-tagged box). Ed25519
+ * nodes (the init default since v0.3.5) carry a 36-byte identity key
+ * protobuf — the size go/rust-libp2p interop requires; the old RSA box is
+ * kept for legacy repos. */
 static int noise_cb_get_identity_key(void *private_key, uint8_t **out_key, size_t *out_len) {
-    struct RsaPrivateKey *rsa = (struct RsaPrivateKey *)private_key;
-    if (!rsa || !rsa->public_key_der || rsa->public_key_length == 0)
+    struct Libp2pIdentityKey *k = (struct Libp2pIdentityKey *)private_key;
+    if (!k)
         return 0;
 
-    struct PublicKey pub_key = {
-        .type = KEYTYPE_RSA,
-        .data = (unsigned char *)rsa->public_key_der,
-        .data_size = rsa->public_key_length
-    };
+    struct PublicKey pub_key;
+    if (k->key_type == KEYTYPE_ED25519) {
+        pub_key.type = KEYTYPE_ED25519;
+        pub_key.data = (unsigned char *)k->ed25519.pub;
+        pub_key.data_size = 32;
+    } else {
+        struct RsaPrivateKey *rsa = &k->rsa;
+        if (!rsa->public_key_der || rsa->public_key_length == 0)
+            return 0;
+        pub_key.type = KEYTYPE_RSA;
+        pub_key.data = (unsigned char *)rsa->public_key_der;
+        pub_key.data_size = rsa->public_key_length;
+    }
 
     size_t protobuf_len = libp2p_crypto_public_key_protobuf_encode_size(&pub_key);
     unsigned char *protobuf = (unsigned char *)malloc(protobuf_len);
@@ -40,10 +53,22 @@ static int noise_cb_get_identity_key(void *private_key, uint8_t **out_key, size_
 
 static int noise_cb_sign_raw(void *private_key, const uint8_t *data, size_t data_len,
                              uint8_t **out_sig, size_t *out_len) {
-    struct RsaPrivateKey *rsa = (struct RsaPrivateKey *)private_key;
-    if (!rsa)
+    struct Libp2pIdentityKey *k = (struct Libp2pIdentityKey *)private_key;
+    if (!k || !out_sig || !out_len)
         return 0;
-    return libp2p_crypto_rsa_sign(rsa, (const char *)data, data_len, out_sig, out_len);
+    if (k->key_type == KEYTYPE_ED25519) {
+        uint8_t *sig = (uint8_t *)malloc(64);
+        if (!sig)
+            return 0;
+        if (!libp2p_crypto_sign_ed25519(k->ed25519.seed, data, data_len, sig)) {
+            free(sig);
+            return 0;
+        }
+        *out_sig = sig;
+        *out_len = 64;
+        return 1;
+    }
+    return libp2p_crypto_rsa_sign(&k->rsa, (const char *)data, data_len, out_sig, out_len);
 }
 
 static int noise_cb_sign(void *private_key, const uint8_t *data, size_t data_len,

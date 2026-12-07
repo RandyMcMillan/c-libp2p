@@ -49,7 +49,7 @@ endif
 DEPS = crypto/test_base58.h crypto/test_rsa.h test_mbedtls.h test_discovery.h test_relay.h test_yamux_v2_push.h test_yamux_v2_push_noise.h
 OBJS = testit.o ../c-protobuf/protobuf.o ../c-protobuf/varint.o \
 	../v2/src/conn/yamux.o ../v2/src/conn/multistream.o ../v2/src/conn/noise.o \
-	../v2/src/conn/noise_callbacks.o ../v2/src/conn/connection.o ../v2/src/crypto/verify.o \
+	../v2/src/conn/noise_callbacks.o ../v2/src/conn/connection.o ../v2/src/crypto/verify.o ../v2/src/crypto/ed25519.o \
 	../v2/src/net/tcp_dial.o ../v2/src/utils/logger.o \
 	../libp2p.a
 
