@@ -46,7 +46,11 @@
 
 #include "libp2p/os/memstream.h"
 
-#if _POSIX_C_SOURCE < 200809L
+/* musl and glibc both provide open_memstream natively, but musl does not
+ * predefine _POSIX_C_SOURCE in this compile, so the version test alone
+ * wrongly selects this shim — which needs funopen (absent on musl) and an
+ * integer fpos_t (musl's is opaque). Skip the shim on non-glibc Linux. */
+#if _POSIX_C_SOURCE < 200809L && !(defined(__linux__) && !defined(__GLIBC__))
 
 #include <stddef.h>
 #include <stdlib.h>
