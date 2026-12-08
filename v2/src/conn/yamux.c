@@ -459,10 +459,28 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     }
 
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u sending payload\n", ctx->stream_id);
-    ssize_t ret = ctx->session->underlying_stream->write(ctx->session->underlying_stream, buf, count);
+    /* Write the full DATA payload even when the underlying transport caps a
+     * single call below `count`: Noise frames at most 65519 plaintext bytes
+     * per record (65535 - 16-byte tag) and returns the consumed count. A
+     * single-call write used to send a 65519-byte Noise record and drop the
+     * remaining 16 bytes of the 65535-byte DATA frame — the peer's reader
+     * then blocked forever mid-frame (2026-12-08 loopback repro: cross-node
+     * cat answered in 1s, received after 39s of deadlock, body corrupt). */
+    size_t payload_off = 0;
+    while (payload_off < count) {
+        ssize_t ret = ctx->session->underlying_stream->write(ctx->session->underlying_stream,
+                                                             buf + payload_off, count - payload_off);
+        if (ret <= 0) {
+            pthread_mutex_unlock(&ctx->session->write_mutex);
+            libp2p_v2_logger_info("yamux", "stream_write stream_id=%u payload write failed at %zu/%zu\n",
+                                  ctx->stream_id, payload_off, count);
+            return -1;
+        }
+        payload_off += (size_t)ret;
+    }
     pthread_mutex_unlock(&ctx->session->write_mutex);
-    libp2p_v2_logger_info("yamux", "stream_write stream_id=%u payload ret=%zd\n", ctx->stream_id, ret);
-    if (ret != (ssize_t)count)
+    libp2p_v2_logger_info("yamux", "stream_write stream_id=%u payload ret=%zu\n", ctx->stream_id, payload_off);
+    if (payload_off != count)
         return -1;
 
     ctx->send_window -= (uint32_t)count;
