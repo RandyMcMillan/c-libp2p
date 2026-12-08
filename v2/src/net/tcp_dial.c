@@ -100,6 +100,16 @@ static void tcp_stream_close(struct Libp2pV2Stream* stream) {
     if (ctx == NULL)
         return; /* another thread is tearing this stream down / already did */
     if (ctx->fd >= 0) {
+        /* shutdown() BEFORE close(): close() alone does not wake threads
+         * blocked in recv() on this fd (macOS leaves the syscall parked on
+         * the socket object), so a yamux reader stuck in a read on a
+         * superseded session never saw the teardown and the session's
+         * stream readers slept forever on buf_cond — the daemon shutdown
+         * hang where teardown blocks behind a kad query holding
+         * topic_assoc's pass_lock. shutdown() delivers EOF/ECONNRESET to
+         * the blocked reader, the reader thread exits, broadcasts
+         * buf_cond, and every waiter observes session->closed. */
+        shutdown(ctx->fd, SHUT_RDWR);
         close(ctx->fd);
     }
     free(ctx);

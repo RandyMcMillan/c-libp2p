@@ -281,10 +281,13 @@ static void yamux_unregister_stream(struct YamuxSession* session, struct YamuxSt
  * session teardown after the reader has exited — that is what makes the
  * free race-free against in-flight frame routing. */
 static void yamux_reap_graveyard(struct YamuxSession* session) {
+    /* Hold pending_mutex across the DESTROYS, not just the unlink: a
+     * concurrent libp2p_yamux_session_goaway walks the live stream list
+     * under this lock to broadcast buf_cond, and broadcasting a ctx whose
+     * cond was just destroyed is UB. */
     pthread_mutex_lock(&session->pending_mutex);
     struct YamuxStreamContext* dead = session->graveyard;
     session->graveyard = NULL;
-    pthread_mutex_unlock(&session->pending_mutex);
     while (dead != NULL) {
         struct YamuxStreamContext* next = dead->next;
         pthread_mutex_destroy(&dead->buf_mutex);
@@ -294,6 +297,7 @@ static void yamux_reap_graveyard(struct YamuxSession* session) {
         free(dead);
         dead = next;
     }
+    pthread_mutex_unlock(&session->pending_mutex);
 }
 
 /* Unregister and park a registered stream context for the reader to reap.
@@ -497,6 +501,9 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
         DBG_SCOPE("yamux_read", "stream %u: waiting for data (pos=%zu len=%zu)\n",
                   ctx->stream_id, ctx->read_buffer_pos, ctx->read_buffer_len);
         pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
+        DBG_SCOPE("yamux_read", "stream %u: woke from buf_cond (closed=%d session_closed=%d pos=%zu len=%zu)\n",
+                  ctx->stream_id, ctx->closed, ctx->session->closed,
+                  ctx->read_buffer_pos, ctx->read_buffer_len);
     }
 }
 
@@ -518,6 +525,18 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
             yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
         }
         ctx->closed = 1;
+        /* Wake any reader blocked in yamux_stream_read on this ctx: without
+         * the broadcast a locally-closed stream whose peer sends nothing
+         * leaves the read parked on buf_cond until the session reader
+         * happens to route a frame — dispatch_close of a kad query stream
+         * mid-read never returned, which was the other half of the
+         * teardown-hang (#50 family). The ctx is parked (not freed), so
+         * the broadcast cannot race buf_cond destruction (reader reaps). */
+        DBG_SCOPE("yamux_read", "stream %u: close broadcasting (closed=%d session_closed=%d)\n",
+                  ctx->stream_id, ctx->closed, session->closed);
+        pthread_mutex_lock(&ctx->buf_mutex);
+        pthread_cond_broadcast(&ctx->buf_cond);
+        pthread_mutex_unlock(&ctx->buf_mutex);
         /* Do NOT free ctx here: the reader thread may hold this pointer
          * mid-frame (no lock across routing). Park it; the reader reaps. */
         yamux_park_stream(session, ctx);
@@ -1073,6 +1092,16 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
         session->underlying_stream = NULL;
     }
     pthread_mutex_unlock(&session->write_mutex);
+    /* Wake every stream reader immediately: they re-check session->closed
+     * when they wake and return -1 instead of waiting for the reader
+     * thread's exit broadcast (which required the underlying close to
+     * actually interrupt a blocked recv). Under pending_mutex so the walk
+     * cannot race the graveyard reaper's cond destruction. */
+    pthread_mutex_lock(&session->pending_mutex);
+    struct YamuxStreamContext* c = session->streams;
+    for (; c != NULL; c = c->next)
+        pthread_cond_broadcast(&c->buf_cond);
+    pthread_mutex_unlock(&session->pending_mutex);
 }
 
 void libp2p_yamux_session_free(struct YamuxSession* session) {
