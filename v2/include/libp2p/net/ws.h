@@ -25,4 +25,12 @@ struct WsListener* libp2p_net_ws_listener_new(const char* ip_address, uint16_t p
 struct Libp2pV2Stream* libp2p_net_ws_listener_accept(struct WsListener* listener);
 void libp2p_net_ws_listener_free(struct WsListener* listener);
 
+/* NIP-11-style HTTP metadata hook: invoked on the service thread when a
+ * plain HTTP request (no WebSocket upgrade) arrives whose Accept header
+ * contains "application/nostr+json". cb fills buf (cap bytes) with the
+ * response body and returns the body length, or <= 0 to decline (the
+ * request then falls through to lws' default empty reply). */
+typedef int (*libp2p_ws_http_info_cb)(char* buf, int cap, void* ctx);
+void libp2p_net_ws_listener_set_http_info_cb(struct WsListener* listener, libp2p_ws_http_info_cb cb, void* ctx);
+
 #endif /* LIBP2P_NET_WS_H */

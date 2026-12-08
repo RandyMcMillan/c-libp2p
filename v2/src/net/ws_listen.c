@@ -66,6 +66,9 @@ struct ws_listener {
 
     pthread_mutex_t list_m;   /* guards the conn list for wait-cancelled scans */
     struct ws_conn *conns;
+
+    libp2p_ws_http_info_cb info_cb; /* NIP-11 metadata responder (may be NULL) */
+    void *info_ctx;
 };
 
 static void ws_conn_free(struct ws_conn *c) {
@@ -235,6 +238,43 @@ static int ws_listen_callback(struct lws *wsi, enum lws_callback_reasons reason,
         break;
     }
 
+    case LWS_CALLBACK_HTTP: {
+        /* Plain HTTP (no ws upgrade): NIP-11 relay-information-document
+         * requests carry Accept: application/nostr+json. WS upgrade
+         * requests never carry that Accept value, so this cannot shadow
+         * the ESTABLISHED path. */
+        struct ws_listener *l = (struct ws_listener *)lws_context_user(lws_get_context(wsi));
+        if (l == NULL || l->info_cb == NULL)
+            break;
+        char acc[256];
+        int an = lws_hdr_copy(wsi, acc, sizeof(acc) - 1, WSI_TOKEN_HTTP_ACCEPT);
+        if (an <= 0 || strstr(acc, "application/nostr+json") == NULL) {
+            /* Not a NIP-11 probe: terminate the HTTP transaction with an
+             * empty 404 instead of leaving the socket hanging (the
+             * pre-existing behavior was no reply at all). */
+            unsigned char nb[256 + LWS_PRE], *np = &nb[LWS_PRE], *ne = &nb[sizeof(nb) - 1];
+            if (lws_add_http_common_headers(wsi, HTTP_STATUS_NOT_FOUND, "text/plain", 0, &np, ne))
+                return 1;
+            if (lws_finalize_write_http_header(wsi, &nb[LWS_PRE], &np, ne))
+                return 1;
+            return lws_http_transaction_completed(wsi);
+        }
+        unsigned char body[LWS_PRE + 4096];
+        int blen = l->info_cb((char *)&body[LWS_PRE], 4096, l->info_ctx);
+        if (blen <= 0)
+            break;
+        unsigned char hbuf[512 + LWS_PRE], *p = &hbuf[LWS_PRE], *end = &hbuf[sizeof(hbuf) - 1];
+        if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK,
+                                        "application/nostr+json",
+                                        (lws_filepos_t)blen, &p, end))
+            return 1;
+        if (lws_finalize_write_http_header(wsi, &hbuf[LWS_PRE], &p, end))
+            return 1;
+        if (lws_write(wsi, &body[LWS_PRE], (size_t)blen, LWS_WRITE_HTTP) < 0)
+            return 1;
+        return lws_http_transaction_completed(wsi);
+    }
+
     default:
         break;
     }
@@ -366,6 +406,14 @@ void libp2p_net_ws_listener_stream_set_text(struct Libp2pV2Stream *stream, int t
     if (c == NULL)
         return;
     c->text_mode = text_mode ? 1 : 0;
+}
+
+void libp2p_net_ws_listener_set_http_info_cb(struct WsListener *listener, libp2p_ws_http_info_cb cb, void *ctx) {
+    if (listener == NULL)
+        return;
+    struct ws_listener *l = (struct ws_listener *)listener;
+    l->info_cb = cb;
+    l->info_ctx = ctx;
 }
 
 static void ws_listen_stream_close(struct Libp2pV2Stream *stream) {
@@ -502,6 +550,12 @@ struct Libp2pV2Stream *libp2p_net_ws_listener_accept(struct WsListener *listener
 
 void libp2p_net_ws_listener_free(struct WsListener *listener) {
     (void)listener;
+}
+
+void libp2p_net_ws_listener_set_http_info_cb(struct WsListener *listener, libp2p_ws_http_info_cb cb, void *ctx) {
+    (void)listener;
+    (void)cb;
+    (void)ctx;
 }
 
 #endif
