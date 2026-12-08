@@ -33,4 +33,13 @@ void libp2p_net_ws_listener_free(struct WsListener* listener);
 typedef int (*libp2p_ws_http_info_cb)(char* buf, int cap, void* ctx);
 void libp2p_net_ws_listener_set_http_info_cb(struct WsListener* listener, libp2p_ws_http_info_cb cb, void* ctx);
 
+/* Browser landing-page hook: same shape as the info hook, invoked when a
+ * plain HTTP request's Accept header contains "text/html" (checked BEFORE
+ * the NIP-11 probe — browsers list html first, NIP-11 probes never carry
+ * it). The listener serves the body with Content-Type: text/html. When no
+ * page hook is registered, browser requests get the same empty 404 as any
+ * other non-probe plain HTTP request. */
+typedef int (*libp2p_ws_http_page_cb)(char* buf, int cap, void* ctx);
+void libp2p_net_ws_listener_set_http_page_cb(struct WsListener* listener, libp2p_ws_http_page_cb cb, void* ctx);
+
 #endif /* LIBP2P_NET_WS_H */

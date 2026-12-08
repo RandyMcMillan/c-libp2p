@@ -69,6 +69,8 @@ struct ws_listener {
 
     libp2p_ws_http_info_cb info_cb; /* NIP-11 metadata responder (may be NULL) */
     void *info_ctx;
+    libp2p_ws_http_page_cb page_cb; /* browser landing page (may be NULL) */
+    void *page_ctx;
 };
 
 static void ws_conn_free(struct ws_conn *c) {
@@ -248,6 +250,26 @@ static int ws_listen_callback(struct lws *wsi, enum lws_callback_reasons reason,
             break;
         char acc[256];
         int an = lws_hdr_copy(wsi, acc, sizeof(acc) - 1, WSI_TOKEN_HTTP_ACCEPT);
+        /* Browser landing page first: browsers send Accept listing
+         * text/html; NIP-11 probes (application/nostr+json only) never
+         * do, so the metadata path below is unaffected. */
+        if (an > 0 && l->page_cb != NULL && strstr(acc, "text/html") != NULL) {
+            unsigned char body[LWS_PRE + 4096];
+            int blen = l->page_cb((char *)&body[LWS_PRE], 4096, l->page_ctx);
+            if (blen > 0) {
+                unsigned char hbuf[512 + LWS_PRE], *hp = &hbuf[LWS_PRE], *he = &hbuf[sizeof(hbuf) - 1];
+                if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK,
+                                                "text/html; charset=utf-8",
+                                                (lws_filepos_t)blen, &hp, he))
+                    return 1;
+                if (lws_finalize_write_http_header(wsi, &hbuf[LWS_PRE], &hp, he))
+                    return 1;
+                if (lws_write(wsi, &body[LWS_PRE], (size_t)blen, LWS_WRITE_HTTP) < 0)
+                    return 1;
+                return lws_http_transaction_completed(wsi);
+            }
+            /* page hook declined: fall through to the NIP-11/404 logic */
+        }
         if (an <= 0 || strstr(acc, "application/nostr+json") == NULL) {
             /* Not a NIP-11 probe: terminate the HTTP transaction with an
              * empty 404 instead of leaving the socket hanging (the
@@ -416,6 +438,14 @@ void libp2p_net_ws_listener_set_http_info_cb(struct WsListener *listener, libp2p
     l->info_ctx = ctx;
 }
 
+void libp2p_net_ws_listener_set_http_page_cb(struct WsListener *listener, libp2p_ws_http_page_cb cb, void *ctx) {
+    if (listener == NULL)
+        return;
+    struct ws_listener *l = (struct ws_listener *)listener;
+    l->page_cb = cb;
+    l->page_ctx = ctx;
+}
+
 static void ws_listen_stream_close(struct Libp2pV2Stream *stream) {
     if (stream == NULL)
         return;
@@ -553,6 +583,12 @@ void libp2p_net_ws_listener_free(struct WsListener *listener) {
 }
 
 void libp2p_net_ws_listener_set_http_info_cb(struct WsListener *listener, libp2p_ws_http_info_cb cb, void *ctx) {
+    (void)listener;
+    (void)cb;
+    (void)ctx;
+}
+
+void libp2p_net_ws_listener_set_http_page_cb(struct WsListener *listener, libp2p_ws_http_page_cb cb, void *ctx) {
     (void)listener;
     (void)cb;
     (void)ctx;
