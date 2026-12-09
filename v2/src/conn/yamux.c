@@ -160,6 +160,13 @@ struct YamuxStreamContext {
      * buf_mutex; buf_cond signals arriving payload (reader -> stream read). */
     pthread_mutex_t buf_mutex;
     pthread_cond_t buf_cond;
+    /* Writer side flow control: a DATA write larger than send_window must
+     * BLOCK until the peer's WINDOW_UPDATE credits it (go-yamux semantics).
+     * Returning "would block" instead truncated messages just over the
+     * 256 KiB initial window: the sender reported failure and closed, the
+     * receiver delivered the partial body as complete (2026-12-09 LAN MM
+     * finding — missing tail, zero-filled, rehash mismatch). */
+    pthread_cond_t window_cond;
     unsigned char* read_buffer;
     size_t read_buffer_len;
     size_t read_buffer_pos;
@@ -260,6 +267,7 @@ static struct YamuxStreamContext* yamux_find_stream(struct YamuxSession* session
 static void yamux_register_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
     pthread_mutex_init(&ctx->buf_mutex, NULL);
     pthread_cond_init(&ctx->buf_cond, NULL);
+    pthread_cond_init(&ctx->window_cond, NULL);
     ctx->next = session->streams;
     session->streams = ctx;
 }
@@ -292,6 +300,7 @@ static void yamux_reap_graveyard(struct YamuxSession* session) {
         struct YamuxStreamContext* next = dead->next;
         pthread_mutex_destroy(&dead->buf_mutex);
         pthread_cond_destroy(&dead->buf_cond);
+        pthread_cond_destroy(&dead->window_cond);
         if (dead->read_buffer)
             free(dead->read_buffer);
         free(dead);
@@ -444,11 +453,29 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     if (count > YAMUX_MAX_PAYLOAD)
         count = YAMUX_MAX_PAYLOAD;
 
+    /* Flow control: block until the peer's WINDOW_UPDATE credits enough
+     * window (go-yamux writer semantics). The old "would block" -1 made
+     * senders truncate any message larger than the initial 256 KiB window:
+     * the tail write failed, the sender closed the stream, and the peer
+     * delivered the partial body as a complete message (2026-12-09 LAN
+     * repro: ~40-byte zero-filled tail, rehash mismatch, bitswap want
+     * MISS). Closed streams wake waiters so teardown cannot hang us. */
+    pthread_mutex_lock(&ctx->buf_mutex);
+    while (count > ctx->send_window && !ctx->closed && !ctx->fin_sent &&
+           !ctx->session->closed)
+        pthread_cond_wait(&ctx->window_cond, &ctx->buf_mutex);
+    if (ctx->session->closed || ctx->fin_sent ||
+        (ctx->closed && ctx->send_window == 0)) {
+        pthread_mutex_unlock(&ctx->buf_mutex);
+        return -1;
+    }
     if (count > ctx->send_window)
         count = ctx->send_window;
+    ctx->send_window -= (uint32_t)count;
+    pthread_mutex_unlock(&ctx->buf_mutex);
 
     if (count == 0)
-        return -1; /* would block until window update */
+        return -1;
 
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u sending DATA header length=%zu\n",
                           ctx->stream_id, count);
@@ -483,7 +510,6 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     if (payload_off != count)
         return -1;
 
-    ctx->send_window -= (uint32_t)count;
     __sync_add_and_fetch(&g_yamux_bytes_out, (unsigned long long)count);
     return (ssize_t)count;
 }
@@ -554,6 +580,7 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
                   ctx->stream_id, ctx->closed, session->closed);
         pthread_mutex_lock(&ctx->buf_mutex);
         pthread_cond_broadcast(&ctx->buf_cond);
+        pthread_cond_broadcast(&ctx->window_cond);
         pthread_mutex_unlock(&ctx->buf_mutex);
         /* Do NOT free ctx here: the reader thread may hold this pointer
          * mid-frame (no lock across routing). Park it; the reader reaps. */
@@ -674,13 +701,17 @@ static void* yamux_server_reader(void* arg) {
                 if (hdr.flags & YAMUX_FLAG_FIN) {
                     pthread_mutex_lock(&existing->buf_mutex);
                     existing->closed = 1;
+                    pthread_cond_broadcast(&existing->window_cond);
                     pthread_mutex_unlock(&existing->buf_mutex);
                     pthread_cond_signal(&existing->buf_cond);
                 }
                 continue;
             }
             if (hdr.type == YAMUX_TYPE_WINDOW_UPDATE) {
+                pthread_mutex_lock(&existing->buf_mutex);
                 existing->send_window += hdr.length;
+                pthread_cond_broadcast(&existing->window_cond);
+                pthread_mutex_unlock(&existing->buf_mutex);
                 if ((hdr.flags & YAMUX_FLAG_ACK) && !existing->syn_ack_received) {
                     /* SYN-ACK for a locally opened stream: wake the opener. */
                     pthread_mutex_lock(&existing->buf_mutex);
@@ -698,11 +729,13 @@ static void* yamux_server_reader(void* arg) {
                     pthread_mutex_lock(&existing->buf_mutex);
                     existing->closed = 1;
                     existing->fin_sent = 1;
+                    pthread_cond_broadcast(&existing->window_cond);
                     pthread_mutex_unlock(&existing->buf_mutex);
                     pthread_cond_signal(&existing->buf_cond);
                 } else if (hdr.flags & YAMUX_FLAG_FIN) {
                     pthread_mutex_lock(&existing->buf_mutex);
                     existing->closed = 1;
+                    pthread_cond_broadcast(&existing->window_cond);
                     pthread_mutex_unlock(&existing->buf_mutex);
                     pthread_cond_signal(&existing->buf_cond);
                 }
@@ -712,6 +745,7 @@ static void* yamux_server_reader(void* arg) {
                 pthread_mutex_lock(&existing->buf_mutex);
                 existing->closed = 1;
                 existing->fin_sent = 1;
+                pthread_cond_broadcast(&existing->window_cond);
                 pthread_mutex_unlock(&existing->buf_mutex);
                 pthread_cond_signal(&existing->buf_cond);
                 continue;
@@ -719,6 +753,7 @@ static void* yamux_server_reader(void* arg) {
             if (hdr.flags & YAMUX_FLAG_FIN) {
                 pthread_mutex_lock(&existing->buf_mutex);
                 existing->closed = 1;
+                pthread_cond_broadcast(&existing->window_cond);
                 pthread_mutex_unlock(&existing->buf_mutex);
                 pthread_cond_signal(&existing->buf_cond);
                 continue;
@@ -772,8 +807,10 @@ static void* yamux_server_reader(void* arg) {
     pthread_mutex_unlock(&session->pending_mutex);
     pthread_cond_broadcast(&session->pending_cond);
     struct YamuxStreamContext* c = session->streams;
-    for (; c != NULL; c = c->next)
+    for (; c != NULL; c = c->next) {
         pthread_cond_broadcast(&c->buf_cond);
+        pthread_cond_broadcast(&c->window_cond);
+    }
 
     yamux_session_release(session); /* the reader's own reference */
     return NULL;
@@ -1117,8 +1154,10 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
      * cannot race the graveyard reaper's cond destruction. */
     pthread_mutex_lock(&session->pending_mutex);
     struct YamuxStreamContext* c = session->streams;
-    for (; c != NULL; c = c->next)
+    for (; c != NULL; c = c->next) {
         pthread_cond_broadcast(&c->buf_cond);
+        pthread_cond_broadcast(&c->window_cond);
+    }
     pthread_mutex_unlock(&session->pending_mutex);
 }
 
