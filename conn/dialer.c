@@ -157,12 +157,16 @@ struct Dialer* libp2p_conn_dialer_new(struct Libp2pPeer* peer, struct Peerstore*
  * Free resources from the Dialer
  * NOTE: this frees the fallback dialer too (should we be doing this?
  * @param in the Dialer struct to free
+ *
+ * in->private_key is BORROWED (owned by the repo identity — since the
+ * ed25519 default it is the type-tagged Libp2pIdentityKey box, not an
+ * RsaPrivateKey) and must NOT be freed here; same contract as the
+ * transport dialer's commented-out free below.
  */
 void libp2p_conn_dialer_free(struct Dialer* in) {
 	if (in != NULL) {
 		if (in->peer_id != NULL)
 			free(in->peer_id);
-		libp2p_crypto_rsa_rsa_private_key_free(in->private_key);
 		if (in->transport_dialers != NULL) {
 			struct Libp2pLinkedList* current = in->transport_dialers;
 			while(current != NULL) {
