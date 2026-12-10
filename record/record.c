@@ -135,53 +135,90 @@ size_t libp2p_record_protobuf_encode_size(const struct Libp2pRecord* in) {
 int libp2p_record_protobuf_decode(const unsigned char* in, size_t in_size, struct Libp2pRecord** out) {
 	size_t pos = 0;
 	int retVal = 0;
+	struct Libp2pRecord* rec = NULL;
 
-	if ( (*out = libp2p_record_new()) == NULL)
+	if (out == NULL || (in == NULL && in_size > 0))
+		return 0;
+	*out = NULL;
+	if ((rec = libp2p_record_new()) == NULL)
 		goto exit;
+	*out = rec;
 
-	while(pos < in_size) {
+	while (pos < in_size) {
 		size_t bytes_read = 0;
-		int field_no;
-		enum WireType field_type;
-		if (!protobuf_decode_field_and_type(&in[pos], in_size, &field_no, &field_type, &bytes_read)) {
+		int field_no = 0;
+		enum WireType field_type = 0;
+		char* field = NULL;
+		size_t field_size = 0;
+		if (!protobuf_decode_field_and_type(&in[pos], in_size - pos, &field_no, &field_type, &bytes_read))
+			goto exit;
+		pos += bytes_read;
+		if (field_no >= 1 && field_no <= 5) {
+			if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+			    !protobuf_decode_length_delimited(in + pos, in_size - pos, &field, &field_size, &bytes_read))
+				goto exit;
+			pos += bytes_read;
+			switch (field_no) {
+				case 1: {
+					char* key_z = realloc(field, field_size + 1);
+					if (key_z == NULL) {
+						free(field);
+						goto exit;
+					}
+					key_z[field_size] = 0;
+					free(rec->key);
+					rec->key = key_z;
+					rec->key_size = field_size;
+					break;
+				}
+				case 2:
+					free(rec->value);
+					rec->value = (unsigned char*)field;
+					rec->value_size = field_size;
+					break;
+				case 3:
+					free(rec->author);
+					rec->author = field;
+					rec->author_size = field_size;
+					break;
+				case 4:
+					free(rec->signature);
+					rec->signature = field;
+					rec->signature_size = field_size;
+					break;
+				case 5:
+					free(rec->time_received);
+					rec->time_received = field;
+					rec->time_received_size = field_size;
+					break;
+			}
+			continue;
+		}
+		if (field_type == WIRETYPE_VARINT) {
+			unsigned long long dummy = 0;
+			if (!protobuf_decode_varint(in + pos, in_size - pos, &dummy, &bytes_read))
+				goto exit;
+		} else if (field_type == WIRETYPE_LENGTH_DELIMITED) {
+			if (!protobuf_decode_length_delimited(in + pos, in_size - pos, &field, &field_size, &bytes_read))
+				goto exit;
+			free(field);
+		} else if (field_type == WIRETYPE_64BIT) {
+			bytes_read = 8;
+		} else if (field_type == WIRETYPE_32BIT) {
+			bytes_read = 4;
+		} else {
 			goto exit;
 		}
+		if (bytes_read > in_size - pos)
+			goto exit;
 		pos += bytes_read;
-		switch(field_no) {
-			case (1): // key
-				if (!protobuf_decode_string(&in[pos], in_size - pos, (char**)&((*out)->key), &bytes_read))
-					goto exit;
-				(*out)->key_size = strlen((*out)->key);
-				pos += bytes_read;
-				break;
-			case (2): // value
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&((*out)->value), &((*out)->value_size), &bytes_read))
-					goto exit;
-				pos += bytes_read;
-				break;
-			case (3): // author
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&((*out)->author), &((*out)->author_size), &bytes_read))
-					goto exit;
-				pos += bytes_read;
-				break;
-			case (4): // signature
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&((*out)->signature), &((*out)->signature_size), &bytes_read))
-					goto exit;
-				pos += bytes_read;
-				break;
-			case (5): // time
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&((*out)->time_received), &((*out)->time_received_size), &bytes_read))
-					goto exit;
-				pos += bytes_read;
-				break;
-		}
 	}
 
 	retVal = 1;
 
 exit:
 	if (retVal == 0) {
-		free(*out);
+		libp2p_record_free(rec);
 		*out = NULL;
 	}
 	return retVal;

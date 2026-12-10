@@ -56,19 +56,29 @@ void libp2p_providerstore_free(struct ProviderStore* in) {
 }
 
 int libp2p_providerstore_add(struct ProviderStore* store, const unsigned char* hash, int hash_size, const unsigned char* peer_id, int peer_id_size) {
-	char hash_str[hash_size + 1];
-	memcpy(hash_str, hash, hash_size);
-	hash_str[hash_size] = 0;
-	char peer_str[peer_id_size + 1];
-	memcpy(peer_str, peer_id, peer_id_size);
-	peer_str[peer_id_size] = 0;
-	libp2p_logger_debug("providerstore", "Adding hash to providerstore. It can be retrieved from %s\n", peer_str);
+	if (store == NULL || hash == NULL || peer_id == NULL || hash_size <= 0 || peer_id_size <= 0)
+		return 0;
+	if (libp2p_logger_watching_class("providerstore")) {
+		char peer_str[128];
+		size_t n = (size_t)peer_id_size < sizeof(peer_str) - 1 ? (size_t)peer_id_size : sizeof(peer_str) - 1;
+		memcpy(peer_str, peer_id, n);
+		peer_str[n] = 0;
+		libp2p_logger_debug("providerstore", "Adding hash (%d bytes) to providerstore for %s\n", hash_size, peer_str);
+	}
 	struct ProviderEntry* entry = (struct ProviderEntry*)malloc(sizeof(struct ProviderEntry));
-	entry->hash = malloc(hash_size);
-	memcpy(entry->hash, hash, hash_size);
+	if (entry == NULL)
+		return 0;
+	entry->hash = malloc((size_t)hash_size);
+	entry->peer_id = malloc((size_t)peer_id_size);
+	if (entry->hash == NULL || entry->peer_id == NULL) {
+		free(entry->hash);
+		free(entry->peer_id);
+		free(entry);
+		return 0;
+	}
+	memcpy(entry->hash, hash, (size_t)hash_size);
 	entry->hash_size = hash_size;
-	entry->peer_id = malloc(peer_id_size);
-	memcpy(entry->peer_id, peer_id, peer_id_size);
+	memcpy(entry->peer_id, peer_id, (size_t)peer_id_size);
 	entry->peer_id_size = peer_id_size;
 	libp2p_utils_vector_add(store->provider_entries, entry);
 	return 1;

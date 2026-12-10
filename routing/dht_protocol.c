@@ -3,6 +3,7 @@
 
 #include "libp2p/crypto/encoding/base58.h"
 #include "libp2p/conn/dialer.h"
+#include "libp2p/net/connectionstream.h"
 #include "libp2p/net/stream.h"
 #include "libp2p/os/utils.h"
 #include "libp2p/routing/dht_protocol.h"
@@ -306,81 +307,80 @@ struct MultiAddress* libp2p_routing_dht_find_peer_ip_multiaddress(struct Libp2pL
 int libp2p_routing_dht_handle_add_provider(struct Stream* stream, struct KademliaMessage* message,
 			struct DhtContext* protocol_context, unsigned char** result_buffer, size_t* result_buffer_size) {
 	int retVal = 0;
-	struct Libp2pPeer *peer = NULL;
-	
-	//TODO: verify peer signature
-	if (libp2p_logger_watching_class("dht_protocol")) {
-		struct Libp2pPeer* first_peer = message->provider_peer_head->item;
-		libp2p_logger_debug("dht_protocol", "Peer %s says he can provide a key.\n", libp2p_peer_id_to_string(first_peer));
-	}
+	struct Libp2pPeer* peer = NULL;
+
+	if (message == NULL || protocol_context == NULL ||
+	    protocol_context->peer_store == NULL || protocol_context->provider_store == NULL ||
+	    message->key == NULL || message->key_size == 0)
+		goto exit;
 
 	struct Libp2pLinkedList* current = message->provider_peer_head;
-	if (current == NULL) {
-		libp2p_logger_error("dht_protocol", "Provider has no peer.\n");
+	if (current == NULL || current->item == NULL || current->next != NULL) {
+		libp2p_logger_error("dht_protocol", "ADD_PROVIDER rejected: expected exactly 1 provider peer\n");
+		goto exit;
+	}
+	peer = (struct Libp2pPeer*)current->item;
+	if (peer->id == NULL || peer->id_size == 0 || memchr(peer->id, '\0', peer->id_size) != NULL) {
+		libp2p_logger_error("dht_protocol", "ADD_PROVIDER rejected: missing or invalid peer id\n");
 		goto exit;
 	}
 
-	// there should only be 1 when adding a provider
-	if (current != NULL) {
-		peer = current->item;
-		if (peer == NULL) {
-			libp2p_logger_error("dht_protocol", "Message add_provider has no peer\n");
-			goto exit;
-		}
-		struct MultiAddress *peer_ma = libp2p_routing_dht_find_peer_ip_multiaddress(peer->addr_head);
-		if (peer_ma == NULL) {
-			libp2p_logger_error("dht_protocol", "Peer has no IP MultiAddress.\n");
-			goto exit;
-		}
-
-		// add what we know to be the ip for this peer
-		/*
-		char *ip;
-		char new_string[255];
-		multiaddress_get_ip_address(session->default_stream->address, &ip);
-		int port = multiaddress_get_ip_port(peer_ma);
-		char* peer_id = multiaddress_get_peer_id(peer_ma);
-		sprintf(new_string, "/ip4/%s/tcp/%d/ipfs/%s", ip, port, peer_id);
-		free(ip);
-		free(peer_id);
-		struct MultiAddress* new_ma = multiaddress_new_from_string(new_string);
-		if (new_ma == NULL)
-			goto exit;
-
-		// TODO: See if the sender is who he says he is
-		// set it as the first in the list
-		struct Libp2pLinkedList* new_head = libp2p_utils_linked_list_new();
-		new_head->item = new_ma;
-		new_head->next = peer->addr_head;
-		peer->addr_head = new_head;
-		*/
-		// now add the peer to the peerstore
-		libp2p_logger_debug("dht_protocol", "About to add peer %s to peerstore\n", peer_ma->string);
-		if (!libp2p_peerstore_add_peer(protocol_context->peer_store, peer))
-			goto exit;
-		libp2p_logger_debug("dht_protocol", "About to add key to providerstore\n");
-		if (!libp2p_providerstore_add(protocol_context->provider_store, (unsigned char*)message->key, message->key_size, (unsigned char*)peer->id, peer->id_size))
-			goto exit;
-	}
-
-	if (!libp2p_routing_dht_protobuf_message(message, result_buffer, result_buffer_size)) {
+	/* Provider records are unauthenticated hints in the kad spec, so the
+	 * ONLY trust anchor is the Noise-authenticated stream peer: a peer may
+	 * announce only itself, never a third party (DHT provider poisoning). */
+	struct SessionContext* session = libp2p_net_connection_get_session_context(stream);
+	if (session == NULL || session->remote_peer_id == NULL || session->remote_peer_id[0] == '\0') {
+		DBG_SCOPE("dht_serve", "add_provider: rejecting unauthenticated stream\n");
 		goto exit;
 	}
+	size_t remote_len = strlen(session->remote_peer_id);
+	if (remote_len != peer->id_size || memcmp(session->remote_peer_id, peer->id, remote_len) != 0) {
+		libp2p_logger_error("dht_protocol", "ADD_PROVIDER rejected: claimed provider %s does not match stream peer %s\n",
+		                    libp2p_peer_id_to_string(peer), session->remote_peer_id);
+		goto exit;
+	}
+
+	/* Empty or non-IP addr lists (DNS/WSS/circuit-only, or omitted addrs
+	 * where the dialer learns the source IP) are valid in go-libp2p. Any
+	 * /p2p/<id> suffix present must name the same authenticated peer. */
+	size_t addr_count = 0;
+	for (struct Libp2pLinkedList* cur = peer->addr_head; cur != NULL; cur = cur->next) {
+		struct MultiAddress* ma = (struct MultiAddress*)cur->item;
+		if (ma == NULL || ma->string == NULL)
+			goto exit;
+		char* addr_peer = multiaddress_get_peer_id(ma);
+		if (addr_peer != NULL) {
+			int match = strcmp(addr_peer, peer->id) == 0;
+			free(addr_peer);
+			if (!match) {
+				libp2p_logger_error("dht_protocol", "ADD_PROVIDER rejected: addr %s names another peer\n", ma->string);
+				goto exit;
+			}
+		}
+		addr_count++;
+	}
+
+	DBG_SCOPE("dht_serve", "add_provider: authenticated peer %s announces key (%zu bytes, %zu addr(s))\n",
+	          session->remote_peer_id, message->key_size, addr_count);
+	if (!libp2p_peerstore_add_peer(protocol_context->peer_store, peer))
+		goto exit;
+	if (!libp2p_providerstore_add(protocol_context->provider_store, (unsigned char*)message->key, message->key_size,
+	                              (unsigned char*)peer->id, peer->id_size))
+		goto exit;
+
+	if (!libp2p_routing_dht_protobuf_message(message, result_buffer, result_buffer_size))
+		goto exit;
 
 	retVal = 1;
-	exit:
+exit:
 	if (retVal != 1) {
 		if (*result_buffer != NULL) {
 			free(*result_buffer);
 			*result_buffer_size = 0;
 			*result_buffer = NULL;
 		}
-		libp2p_logger_error("dht_protocol", "add_provider returning false\n");
+		DBG_SCOPE("dht_serve", "add_provider: rejected\n");
 	}
-	/*
-	if (peer != NULL)
-		libp2p_peer_free(peer);
-	*/
 	return retVal;
 }
 
@@ -552,22 +552,28 @@ int libp2p_routing_dht_handle_message(struct Stream* stream, struct DhtContext* 
 	// handle message
 	switch(message->message_type) {
 		case(MESSAGE_TYPE_PUT_VALUE): // store a value in local storage
-				libp2p_routing_dht_handle_put_value(stream, message, protocol_context);
+				if (!libp2p_routing_dht_handle_put_value(stream, message, protocol_context))
+					goto exit;
 				break;
 		case(MESSAGE_TYPE_GET_VALUE): // get a value from local storage
-				libp2p_routing_dht_handle_get_value(stream, message, protocol_context, &result_buffer, &result_buffer_size);
+				if (!libp2p_routing_dht_handle_get_value(stream, message, protocol_context, &result_buffer, &result_buffer_size))
+					goto exit;
 				break;
 		case(MESSAGE_TYPE_ADD_PROVIDER): // client wants us to know he can provide something
-				libp2p_routing_dht_handle_add_provider(stream, message, protocol_context, &result_buffer, &result_buffer_size);
+				if (!libp2p_routing_dht_handle_add_provider(stream, message, protocol_context, &result_buffer, &result_buffer_size))
+					goto exit;
 				break;
 		case(MESSAGE_TYPE_GET_PROVIDERS): // see if we can help, and send closer peers
-				libp2p_routing_dht_handle_get_providers(stream, message, protocol_context, &result_buffer, &result_buffer_size);
+				if (!libp2p_routing_dht_handle_get_providers(stream, message, protocol_context, &result_buffer, &result_buffer_size))
+					goto exit;
 				break;
 		case(MESSAGE_TYPE_FIND_NODE): // find peers
-				libp2p_routing_dht_handle_find_node(stream, message, protocol_context, &result_buffer, &result_buffer_size);
+				if (!libp2p_routing_dht_handle_find_node(stream, message, protocol_context, &result_buffer, &result_buffer_size))
+					goto exit;
 				break;
 		case(MESSAGE_TYPE_PING):
-				libp2p_routing_dht_handle_ping(message, &result_buffer, &result_buffer_size);
+				if (!libp2p_routing_dht_handle_ping(message, &result_buffer, &result_buffer_size))
+					goto exit;
 				break;
 	}
 	// if we have something to send, send it.

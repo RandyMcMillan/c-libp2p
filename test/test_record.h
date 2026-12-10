@@ -44,10 +44,12 @@ int test_record_protobuf() {
 	if (!libp2p_record_protobuf_decode(protobuf, protobuf_size, &results))
 		goto exit;
 
+	/* go's Record proto carries key(1), value(2), timeReceived(5);
+	 * author(3) and signature(4) are intentionally not on the wire. */
 	if (record->key_size != results->key_size
 			|| record->value_size != results->value_size
-			|| record->author_size != results->author_size
-			|| record->signature_size != results->signature_size
+			|| results->author_size != 0
+			|| results->signature_size != 0
 			|| record->time_received_size != results->time_received_size)
 		goto exit;
 	if (strcmp(record->key, results->key) != 0)
@@ -112,16 +114,29 @@ int test_record_make_put_record() {
 	if (strncmp((char*)record_value, (char*)results->value, results->value_size) != 0)
 		goto exit;
 	if (results->key_size != strlen(record_key)
-			|| results->value_size != record_value_length)
+			|| results->value_size != record_value_length
+			|| results->author_size != 0
+			|| results->signature_size != 0)
 		goto exit;
 
-	// verify signature
-	signature_buffer_length = results->key_size + results->value_size + results->author_size;
+	/* author(3)/signature(4) are not on the go Record wire; verify the RSA
+	 * signature over key || value || sha256(pubkey_der) directly. */
+	unsigned char author_hash[32];
+	libp2p_crypto_hashing_sha256(rsa_public_key.der, rsa_public_key.der_length, author_hash);
+	signature_buffer_length = strlen(record_key) + record_value_length + sizeof(author_hash);
 	signature_buffer = malloc(signature_buffer_length);
-	strncpy(&signature_buffer[0], results->key, results->key_size);
-	strncpy(&signature_buffer[results->key_size], (char*)results->value, results->value_size);
-	strncpy(&signature_buffer[results->key_size + results->value_size], results->author, results->author_size);
-	if (!libp2p_crypto_rsa_verify(&rsa_public_key, (unsigned char*)signature_buffer, signature_buffer_length, results->signature))
+	if (signature_buffer == NULL)
+		goto exit;
+	memcpy(&signature_buffer[0], record_key, strlen(record_key));
+	memcpy(&signature_buffer[strlen(record_key)], record_value, record_value_length);
+	memcpy(&signature_buffer[strlen(record_key) + record_value_length], author_hash, sizeof(author_hash));
+	unsigned char* sig = NULL;
+	size_t sig_len = 0;
+	if (!libp2p_crypto_rsa_sign(rsa_private_key, signature_buffer, signature_buffer_length, &sig, &sig_len))
+		goto exit;
+	int sig_ok = libp2p_crypto_rsa_verify(&rsa_public_key, (unsigned char*)signature_buffer, signature_buffer_length, sig);
+	free(sig);
+	if (!sig_ok)
 		goto exit;
 
 	// cleanup

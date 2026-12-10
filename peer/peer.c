@@ -244,12 +244,9 @@ int libp2p_peer_protobuf_encode(struct Libp2pPeer* in, unsigned char* buffer, si
 		unsigned char* tmp = raw_id;
 		size_t raw_len = sizeof(raw_id);
 		if (multiaddr_encoding_base58_decode(in->id, in->id_size, &tmp, &raw_len) && raw_len > 0 && raw_len <= sizeof(raw_id)) {
-			/* the decoder RIGHT-ALIGNS the canonical bytes at the END of
-			 * the buffer and only shrinks the length — it never advances
-			 * the pointer (wire-level verified: reading from the start
-			 * put 30 zero bytes + a 4-byte id prefix on the wire,
-			 * corrupting every provider record; the #51 gate caught it) */
-			wire_id = raw_id + (sizeof(raw_id) - raw_len);
+			/* multiaddr_encoding_base58_decode left-aligns the canonical
+			 * bytes at raw_id[0..raw_len). */
+			wire_id = raw_id;
 			wire_id_size = raw_len;
 		}
 	}
@@ -292,28 +289,33 @@ int libp2p_peer_protobuf_decode(unsigned char* in, size_t in_size, struct Libp2p
 	char* buffer = NULL;
 	size_t buffer_size = 0;
 	struct Libp2pLinkedList* last = NULL;
+	struct Libp2pPeer* ptr = NULL;
 
-	*out = libp2p_peer_new();
-	if ( *out == NULL)
+	if (out == NULL || (in == NULL && in_size > 0))
+		return 0;
+	*out = NULL;
+	if ((ptr = libp2p_peer_new()) == NULL)
 		goto exit;
+	*out = ptr;
 
-	struct Libp2pPeer* ptr = *out;
-
-	ptr->addr_head = NULL;
-
-	while(pos < in_size) {
+	while (pos < in_size) {
 		size_t bytes_read = 0;
-		int field_no;
-		enum WireType field_type;
-		if (protobuf_decode_field_and_type(&in[pos], in_size, &field_no, &field_type, &bytes_read) == 0) {
+		int field_no = 0;
+		enum WireType field_type = 0;
+		if (!protobuf_decode_field_and_type(&in[pos], in_size - pos, &field_no, &field_type, &bytes_read))
 			goto exit;
-		}
 		pos += bytes_read;
-		switch(field_no) {
-			case (1): // id
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&(ptr->id),&(ptr->id_size), &bytes_read))
+		switch (field_no) {
+			case (1): { // id
+				char* id = NULL;
+				size_t id_size = 0;
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, &id, &id_size, &bytes_read))
 					goto exit;
 				pos += bytes_read;
+				free(ptr->id);
+				ptr->id = id;
+				ptr->id_size = id_size;
 				/* Wire ids are RAW multihash bytes; the peerstore convention
 				 * is the base58 string (every string-based consumer —
 				 * session registry, bitswap attribution, the findprovs API —
@@ -329,48 +331,71 @@ int libp2p_peer_protobuf_decode(unsigned char* in, size_t in_size, struct Libp2p
 						unsigned char b58buf[128];
 						unsigned char* b58p = b58buf;
 						size_t b58len = sizeof(b58buf);
-						if (multiaddr_encoding_base58_encode((const unsigned char*)ptr->id, ptr->id_size, &b58p, &b58len) &&
-						    b58len > 0 && b58len < sizeof(b58buf)) {
-							free(ptr->id);
-							ptr->id = malloc(b58len + 1);
-							if (ptr->id == NULL)
-								goto exit;
-							memcpy(ptr->id, b58buf, b58len);
-							ptr->id[b58len] = 0;
-							/* b58len INCLUDES the NUL; id_size must be the
-							 * string length (peerstore convention) or a
-							 * re-encode sees the NUL inside id_size, skips
-							 * the base58->raw conversion, and puts the
-							 * STRING bytes on the wire (#51 gate) */
-							ptr->id_size = b58len - 1;
-						}
+						if (!multiaddr_encoding_base58_encode((const unsigned char*)ptr->id, ptr->id_size, &b58p, &b58len) ||
+						    b58len == 0 || b58len >= sizeof(b58buf))
+							goto exit;
+						char* norm = malloc(b58len + 1);
+						if (norm == NULL)
+							goto exit;
+						memcpy(norm, b58buf, b58len);
+						norm[b58len] = 0;
+						free(ptr->id);
+						ptr->id = norm;
+						ptr->id_size = b58len - 1;
 					}
 				}
 				break;
+			}
 			case (2): { // multiaddress bytes
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, &buffer, &buffer_size, &bytes_read))
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, &buffer, &buffer_size, &bytes_read))
 					goto exit;
 				pos += bytes_read;
-				// now turn it into multiaddress
-				struct Libp2pLinkedList* current = libp2p_utils_linked_list_new();
-				if (current == NULL)
-					goto exit;
 				struct MultiAddress* address = multiaddress_new_from_bytes((unsigned char*)buffer, buffer_size);
-				current->item = (void*)address;
 				free(buffer);
 				buffer = NULL;
-				// assign the values
-				if (ptr->addr_head == NULL) {
-					ptr->addr_head = current;
-				} else {
-					last->next = current;
+				if (address == NULL)
+					goto exit;
+				struct Libp2pLinkedList* current = libp2p_utils_linked_list_new();
+				if (current == NULL) {
+					multiaddress_free(address);
+					goto exit;
 				}
+				current->item = (void*)address;
+				if (ptr->addr_head == NULL)
+					ptr->addr_head = current;
+				else
+					last->next = current;
 				last = current;
-				current = NULL;
 				break;
 			}
-			case (3): // enum as varint
-				if (!protobuf_decode_varint(&in[pos], in_size - pos, (long long unsigned int*)&ptr->connection_type, &bytes_read))
+			case (3): { // connectionType enum as varint
+				unsigned long long v = 0;
+				if (field_type != WIRETYPE_VARINT ||
+				    !protobuf_decode_varint(&in[pos], in_size - pos, &v, &bytes_read))
+					goto exit;
+				ptr->connection_type = (enum ConnectionType)v;
+				pos += bytes_read;
+				break;
+			}
+			default:
+				if (field_type == WIRETYPE_VARINT) {
+					unsigned long long dummy = 0;
+					if (!protobuf_decode_varint(&in[pos], in_size - pos, &dummy, &bytes_read))
+						goto exit;
+				} else if (field_type == WIRETYPE_LENGTH_DELIMITED) {
+					if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, &buffer, &buffer_size, &bytes_read))
+						goto exit;
+					free(buffer);
+					buffer = NULL;
+				} else if (field_type == WIRETYPE_64BIT) {
+					bytes_read = 8;
+				} else if (field_type == WIRETYPE_32BIT) {
+					bytes_read = 4;
+				} else {
+					goto exit;
+				}
+				if (bytes_read > in_size - pos)
 					goto exit;
 				pos += bytes_read;
 				break;
@@ -381,11 +406,12 @@ int libp2p_peer_protobuf_decode(unsigned char* in, size_t in_size, struct Libp2p
 
 exit:
 	if (retVal == 0) {
-		free(*out);
+		if (ptr != NULL)
+			ptr->sessionContext = NULL;
+		libp2p_peer_free(ptr);
 		*out = NULL;
 	}
-	if (buffer != NULL)
-		free(buffer);
+	free(buffer);
 	return retVal;
 }
 

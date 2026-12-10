@@ -200,6 +200,25 @@ int libp2p_message_protobuf_encode(const struct KademliaMessage* in, unsigned ch
 	return 1;
 }
 
+static int kad_append_peer(struct Libp2pLinkedList** head, struct Libp2pLinkedList** tail,
+                           const unsigned char* data, size_t data_size) {
+	struct Libp2pPeer* peer = NULL;
+	if (!libp2p_peer_protobuf_decode((unsigned char*)data, data_size, &peer))
+		return 0;
+	struct Libp2pLinkedList* item = libp2p_utils_linked_list_new();
+	if (item == NULL) {
+		libp2p_peer_free(peer);
+		return 0;
+	}
+	item->item = peer;
+	if (*head == NULL)
+		*head = item;
+	else
+		(*tail)->next = item;
+	*tail = item;
+	return 1;
+}
+
 int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct KademliaMessage** out) {
 	size_t pos = 0;
 	int retVal = 0;
@@ -208,42 +227,66 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 	int field_no = 0;
 	enum WireType field_type = 0;
 	unsigned char* buffer = NULL;
-	struct Libp2pLinkedList* current_item = NULL;
 	struct Libp2pLinkedList* last_closer = NULL;
 	struct Libp2pLinkedList* last_provider = NULL;
 	struct KademliaMessage* ptr = NULL;
 
-	if ( (*out = libp2p_message_new()) == NULL)
+	if (out == NULL || (in == NULL && in_size > 0))
+		return 0;
+	*out = NULL;
+	if ((ptr = libp2p_message_new()) == NULL)
 		goto exit;
+	*out = ptr;
 
-	ptr = *out;
-
-	while(pos < in_size) {
+	while (pos < in_size) {
 		bytes_read = 0;
 		field_no = 0;
 		field_type = 0;
-		if (protobuf_decode_field_and_type(&in[pos], in_size, &field_no, &field_type, &bytes_read) == 0) {
+		if (!protobuf_decode_field_and_type(&in[pos], in_size - pos, &field_no, &field_type, &bytes_read))
 			goto exit;
-		}
 		pos += bytes_read;
-		if (field_no < 1)
-			goto exit;
-		switch(field_no) {
-			case (1): // message type
-				if (!protobuf_decode_varint(&in[pos], in_size - pos, (long long unsigned int*)&ptr->message_type , &bytes_read))
+		switch (field_no) {
+			case (1): { // messageType
+				unsigned long long v = 0;
+				if (field_type != WIRETYPE_VARINT ||
+				    !protobuf_decode_varint(&in[pos], in_size - pos, &v, &bytes_read) || v > MESSAGE_TYPE_PING)
 					goto exit;
+				ptr->message_type = (enum MessageType)v;
 				pos += bytes_read;
 				break;
-			case (2): // key (go kad pb v0.42: key = 2)
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&ptr->key, &ptr->key_size, &bytes_read))
+			}
+			case (2): { // key
+				char* key = NULL;
+				size_t key_size = 0;
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, &key, &key_size, &bytes_read))
 					goto exit;
+				free(ptr->key);
+				ptr->key = key;
+				ptr->key_size = key_size;
 				pos += bytes_read;
 				break;
-			case (3): // record (go kad pb v0.42: record = 3)
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
+			}
+			case (3): { // record
+				struct Libp2pRecord* rec = NULL;
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
-				// turn this back into a record
-				if (!libp2p_record_protobuf_decode(buffer, buffer_size, &ptr->record)) {
+				int ok = libp2p_record_protobuf_decode(buffer, buffer_size, &rec);
+				free(buffer);
+				buffer = NULL;
+				if (!ok)
+					goto exit;
+				libp2p_record_free(ptr->record);
+				ptr->record = rec;
+				pos += bytes_read;
+				break;
+			}
+			case (8): // closerPeers
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
+					goto exit;
+				if (!kad_append_peer(&ptr->closer_peer_head, &last_closer, buffer, buffer_size)) {
 					free(buffer);
 					buffer = NULL;
 					goto exit;
@@ -252,59 +295,31 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				buffer = NULL;
 				pos += bytes_read;
 				break;
-			case (8): // closer peers (go kad pb v0.42: closerPeers = 8)
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
+			case (9): // providerPeers
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
 					goto exit;
-				// turn this back into a peer
-				current_item = libp2p_utils_linked_list_new();
-				if (current_item == NULL)
+				if (!kad_append_peer(&ptr->provider_peer_head, &last_provider, buffer, buffer_size)) {
+					free(buffer);
+					buffer = NULL;
 					goto exit;
-				if (!libp2p_peer_protobuf_decode(buffer, buffer_size, (struct Libp2pPeer**)&current_item->item))
-					goto exit;
+				}
 				free(buffer);
 				buffer = NULL;
-				if (ptr->closer_peer_head == NULL) {
-					ptr->closer_peer_head = current_item;
-				} else {
-					last_closer->next = current_item;
-				}
-				last_closer = current_item;
 				pos += bytes_read;
 				break;
-			case (9): // provider peers (go kad pb v0.42: providerPeers = 9)
-				if (!protobuf_decode_length_delimited(&in[pos], in_size - pos, (char**)&buffer, &buffer_size, &bytes_read))
+			case (10): { // clusterLevelRaw
+				unsigned long long clDummy = 0;
+				if (field_type != WIRETYPE_VARINT ||
+				    !protobuf_decode_varint(&in[pos], in_size - pos, &clDummy, &bytes_read))
 					goto exit;
-				// turn this back into a peer
-				current_item = libp2p_utils_linked_list_new();
-				if (current_item == NULL)
-					goto exit;
-				struct Libp2pPeer* peer = NULL;
-				if (!libp2p_peer_protobuf_decode(buffer, buffer_size, &peer))
-					goto exit;
-				current_item->item = peer;
-				free(buffer);
-				buffer = NULL;
-				if (ptr->provider_peer_head == NULL) {
-					ptr->provider_peer_head = current_item;
-				} else {
-					last_provider->next = current_item;
-				}
-				last_provider = current_item;
-				pos += bytes_read;
-				break;
-			case (10): { // clusterLevelRaw (varint; go kad pb v0.42) — our own
-				// encoder always emits it; the old switch had no case for it
-				// and the missing pos advance failed EVERY decode (#11 chain
-				// regression: peers could not read each other's queries).
-				unsigned long long clDummy;
-				if (!protobuf_decode_varint(&in[pos], in_size - pos, &clDummy, &bytes_read))
-					goto exit;
+				ptr->cluster_level_raw = (int32_t)clDummy;
 				pos += bytes_read;
 				break;
 			}
-			default: // skip unknown fields by wire type (protobuf rule)
+			default:
 				if (field_type == WIRETYPE_VARINT) {
-					unsigned long long dummy;
+					unsigned long long dummy = 0;
 					if (!protobuf_decode_varint(&in[pos], in_size - pos, &dummy, &bytes_read))
 						goto exit;
 				} else if (field_type == WIRETYPE_LENGTH_DELIMITED) {
@@ -319,7 +334,7 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 				} else {
 					goto exit;
 				}
-				if (pos + bytes_read > in_size)
+				if (bytes_read > in_size - pos)
 					goto exit;
 				pos += bytes_read;
 				break;
@@ -330,10 +345,9 @@ int libp2p_message_protobuf_decode(unsigned char* in, size_t in_size, struct Kad
 
 exit:
 	if (retVal == 0) {
-		free(*out);
+		libp2p_message_free(ptr);
 		*out = NULL;
 	}
-	if (buffer != NULL)
-		free(buffer);
+	free(buffer);
 	return retVal;
 }

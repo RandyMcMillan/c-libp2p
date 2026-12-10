@@ -22,6 +22,7 @@
 #include "test_yamux_v2_push_noise.h"
 #include "test_conn.h"
 #include "test_record.h"
+#include "test_dht_provider.h"
 #include "test_peer.h"
 #include "test_yamux.h"
 #include "test_net.h"
@@ -144,6 +145,10 @@ int build_test_collection() {
 	add_test("test_record_make_put_record", test_record_make_put_record,1);
 	add_test("test_record_peer_protobuf", test_record_peer_protobuf,1);
 	add_test("test_record_message_protobuf", test_record_message_protobuf,1);
+	add_test("test_protobuf_bounds_and_wire_types", test_protobuf_bounds_and_wire_types, 1);
+	add_test("test_kad_decode_unknown_fields_and_malformed", test_kad_decode_unknown_fields_and_malformed, 1);
+	add_test("test_kad_peer_id_base58_wire_roundtrip", test_kad_peer_id_base58_wire_roundtrip, 1);
+	add_test("test_dht_add_provider_requires_authenticated_self", test_dht_add_provider_requires_authenticated_self, 1);
 	add_test("test_peer", test_peer,1);
 	add_test("test_peer_protobuf", test_peer_protobuf,1);
 	add_test("test_peerstore", test_peerstore,1);

@@ -46,7 +46,7 @@ BSSL_REQ = $(BSSL_DIR)/libssl.a
 else
 TLS_LIBS = -L/opt/homebrew/opt/openssl/lib -lssl -lcrypto
 endif
-DEPS = crypto/test_base58.h crypto/test_rsa.h test_mbedtls.h test_discovery.h test_relay.h test_yamux_v2_push.h test_yamux_v2_push_noise.h
+DEPS = crypto/test_base58.h crypto/test_rsa.h test_mbedtls.h test_discovery.h test_relay.h test_yamux_v2_push.h test_yamux_v2_push_noise.h test_dht_provider.h
 OBJS = testit.o ../c-protobuf/protobuf.o ../c-protobuf/varint.o \
 	../v2/src/conn/yamux.o ../v2/src/conn/multistream.o ../v2/src/conn/noise.o \
 	../v2/src/conn/noise_callbacks.o ../v2/src/conn/connection.o ../v2/src/crypto/verify.o ../v2/src/crypto/ed25519.o \
