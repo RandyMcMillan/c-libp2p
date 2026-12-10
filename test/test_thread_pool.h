@@ -36,3 +36,27 @@ int test_thpool_runs_jobs_and_destroys(void) {
 	pthread_mutex_destroy(&c.mtx);
 	return ok;
 }
+
+int test_thpool_multi_pool_isolation(void) {
+	threadpool p1 = thpool_init(2);
+	threadpool p2 = thpool_init(2);
+	if (p1 == NULL || p2 == NULL) {
+		thpool_destroy(p1);
+		thpool_destroy(p2);
+		return 0;
+	}
+	struct thpool_test_counter c1 = { PTHREAD_MUTEX_INITIALIZER, 0 };
+	struct thpool_test_counter c2 = { PTHREAD_MUTEX_INITIALIZER, 0 };
+	for (int i = 0; i < 16; i++)
+		thpool_add_work(p1, thpool_test_incr_counter, &c1);
+	thpool_wait(p1);
+	thpool_destroy(p1);
+	for (int i = 0; i < 32; i++)
+		thpool_add_work(p2, thpool_test_incr_counter, &c2);
+	thpool_wait(p2);
+	int ok = (c1.count == 16 && c2.count == 32);
+	thpool_destroy(p2);
+	pthread_mutex_destroy(&c1.mtx);
+	pthread_mutex_destroy(&c2.mtx);
+	return ok;
+}

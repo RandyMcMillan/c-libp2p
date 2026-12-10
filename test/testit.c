@@ -167,6 +167,7 @@ int build_test_collection() {
 	add_test("test_os_utils_strnstr_bounded", test_os_utils_strnstr_bounded, 1);
 	add_test("test_os_utils_mkdir_and_is_directory", test_os_utils_mkdir_and_is_directory, 1);
 	add_test("test_thpool_runs_jobs_and_destroys", test_thpool_runs_jobs_and_destroys, 1);
+	add_test("test_thpool_multi_pool_isolation", test_thpool_multi_pool_isolation, 1);
 	return 1;
 };
 

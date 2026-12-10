@@ -34,11 +34,6 @@
 #define err(str)
 #endif
 
-static volatile int threads_keepalive;
-static volatile int threads_on_hold;
-
-
-
 /* ========================== STRUCTURES ============================ */
 
 
@@ -83,8 +78,13 @@ typedef struct thpool_{
 	volatile int num_threads_working;    /* threads currently working */
 	pthread_mutex_t  thcount_lock;       /* used for thread count etc */
 	pthread_cond_t  threads_all_idle;    /* signal to thpool_wait     */
+	volatile int threads_keepalive;      /* per-pool run flag         */
+	volatile int threads_on_hold;        /* per-pool pause flag       */
 	jobqueue  jobqueue;                  /* job queue                 */
 } thpool_;
+
+/* Calling worker's pool, so SIGUSR1 pause never touches another pool */
+static __thread thpool_* tls_thpool = NULL;
 
 
 
@@ -120,9 +120,6 @@ static void  bsem_wait(struct bsem *bsem_p);
 /* Initialise thread pool */
 struct thpool_* thpool_init(int num_threads){
 
-	threads_on_hold   = 0;
-	threads_keepalive = 1;
-
 	if (num_threads < 0){
 		num_threads = 0;
 	}
@@ -136,6 +133,8 @@ struct thpool_* thpool_init(int num_threads){
 	}
 	thpool_p->num_threads_alive   = 0;
 	thpool_p->num_threads_working = 0;
+	thpool_p->threads_keepalive   = 1;
+	thpool_p->threads_on_hold     = 0;
 
 	/* Initialise the job queue */
 	if (jobqueue_init(&thpool_p->jobqueue) == -1){
@@ -161,7 +160,7 @@ struct thpool_* thpool_init(int num_threads){
 	for (n=0; n<num_threads; n++){
 		if (thread_init(thpool_p, &thpool_p->threads[n], n) != 0){
 			err("thpool_init(): Could not create worker thread\n");
-			threads_keepalive = 0;
+			thpool_p->threads_keepalive = 0;
 			bsem_post_all(thpool_p->jobqueue.has_jobs);
 			while (thpool_p->num_threads_alive > 0){
 				bsem_post_all(thpool_p->jobqueue.has_jobs);
@@ -233,7 +232,7 @@ void thpool_destroy(thpool_* thpool_p){
 	volatile int threads_total = thpool_p->num_threads_alive;
 
 	/* End each thread 's infinite loop */
-	threads_keepalive = 0;
+	thpool_p->threads_keepalive = 0;
 
 	/* Give one second to kill idle threads */
 	double TIMEOUT = 1.0;
@@ -260,12 +259,16 @@ void thpool_destroy(thpool_* thpool_p){
 		thread_destroy(thpool_p->threads[n]);
 	}
 	free(thpool_p->threads);
+	pthread_mutex_destroy(&thpool_p->thcount_lock);
+	pthread_cond_destroy(&thpool_p->threads_all_idle);
 	free(thpool_p);
 }
 
 
 /* Pause all threads in threadpool */
 void thpool_pause(thpool_* thpool_p) {
+	if (thpool_p == NULL) return;
+	thpool_p->threads_on_hold = 1;
 	int n;
 	for (n=0; n < thpool_p->num_threads_alive; n++){
 		pthread_kill(thpool_p->threads[n]->pthread, SIGUSR1);
@@ -275,12 +278,8 @@ void thpool_pause(thpool_* thpool_p) {
 
 /* Resume all threads in threadpool */
 void thpool_resume(thpool_* thpool_p) {
-    // resuming a single threadpool hasn't been
-    // implemented yet, meanwhile this supresses
-    // the warnings
-    (void)thpool_p;
-
-	threads_on_hold = 0;
+	if (thpool_p == NULL) return;
+	thpool_p->threads_on_hold = 0;
 }
 
 
@@ -325,8 +324,8 @@ static int thread_init (thpool_* thpool_p, struct thread** thread_p, int id){
 /* Sets the calling thread on hold */
 static void thread_hold(int sig_id) {
     (void)sig_id;
-	threads_on_hold = 1;
-	while (threads_on_hold){
+    if (tls_thpool == NULL) return;
+	while (tls_thpool->threads_on_hold){
 		sleep(1);
 	}
 }
@@ -361,6 +360,7 @@ static void* thread_do(struct thread* thread_p){
 
 	/* Assure all threads have been created before starting serving */
 	thpool_* thpool_p = thread_p->thpool_p;
+	tls_thpool = thpool_p;
 
 	/* Register signal handler */
 	struct sigaction act;
@@ -376,11 +376,11 @@ static void* thread_do(struct thread* thread_p){
 	thpool_p->num_threads_alive += 1;
 	pthread_mutex_unlock(&thpool_p->thcount_lock);
 
-	while(threads_keepalive){
+	while(thpool_p->threads_keepalive){
 
 		bsem_wait(thpool_p->jobqueue.has_jobs);
 
-		if (threads_keepalive){
+		if (thpool_p->threads_keepalive){
 
 			pthread_mutex_lock(&thpool_p->thcount_lock);
 			thpool_p->num_threads_working++;
@@ -521,6 +521,9 @@ static struct job* jobqueue_pull(jobqueue* jobqueue_p){
 /* Free all queue resources back to the system */
 static void jobqueue_destroy(jobqueue* jobqueue_p){
 	jobqueue_clear(jobqueue_p);
+	pthread_mutex_destroy(&jobqueue_p->has_jobs->mutex);
+	pthread_cond_destroy(&jobqueue_p->has_jobs->cond);
+	pthread_mutex_destroy(&jobqueue_p->rwmutex);
 	free(jobqueue_p->has_jobs);
 }
 
@@ -545,7 +548,9 @@ static void bsem_init(bsem *bsem_p, int value) {
 
 /* Reset semaphore to 0 */
 static void bsem_reset(bsem *bsem_p) {
-	bsem_init(bsem_p, 0);
+	pthread_mutex_lock(&bsem_p->mutex);
+	bsem_p->v = 0;
+	pthread_mutex_unlock(&bsem_p->mutex);
 }
 
 
