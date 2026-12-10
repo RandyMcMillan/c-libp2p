@@ -1,5 +1,6 @@
 #include <string.h>
 #include "libp2p/net/multistream.h"
+#include "libp2p/net/connectionstream.h"
 
 #include "libp2p/net/stream.h"
 
@@ -77,4 +78,16 @@ int test_stream_latest_raw_session_default() {
 	libp2p_stream_free(raw);
 	libp2p_stream_free(default_child);
 	return retVal;
+}
+
+int test_stream_session_context_null_safe(void) {
+	if (libp2p_net_connection_get_session_context(NULL) != NULL)
+		return 0;
+	struct Stream* raw = libp2p_stream_new();
+	if (raw == NULL)
+		return 0;
+	raw->stream_context = NULL;
+	int ok = (libp2p_net_connection_get_session_context(raw) == NULL);
+	libp2p_stream_free(raw);
+	return ok;
 }

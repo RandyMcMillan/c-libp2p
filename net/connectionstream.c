@@ -290,5 +290,7 @@ struct SessionContext* libp2p_net_connection_get_session_context(struct Stream* 
 	while (current_stream->parent_stream != NULL)
 		current_stream = current_stream->parent_stream;
 	struct ConnectionContext* ctx = (struct ConnectionContext*)current_stream->stream_context;
+	if (ctx == NULL)
+		return NULL;
 	return ctx->session_context;
 }
