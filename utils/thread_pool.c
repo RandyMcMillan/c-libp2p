@@ -159,7 +159,24 @@ struct thpool_* thpool_init(int num_threads){
 	/* Thread init */
 	int n;
 	for (n=0; n<num_threads; n++){
-		thread_init(thpool_p, &thpool_p->threads[n], n);
+		if (thread_init(thpool_p, &thpool_p->threads[n], n) != 0){
+			err("thpool_init(): Could not create worker thread\n");
+			threads_keepalive = 0;
+			bsem_post_all(thpool_p->jobqueue.has_jobs);
+			while (thpool_p->num_threads_alive > 0){
+				bsem_post_all(thpool_p->jobqueue.has_jobs);
+				sleep(1);
+			}
+			for (int k = 0; k < n; k++){
+				thread_destroy(thpool_p->threads[k]);
+			}
+			free(thpool_p->threads);
+			jobqueue_destroy(&thpool_p->jobqueue);
+			pthread_mutex_destroy(&thpool_p->thcount_lock);
+			pthread_cond_destroy(&thpool_p->threads_all_idle);
+			free(thpool_p);
+			return NULL;
+		}
 #if THPOOL_DEBUG
 			printf("THPOOL_DEBUG: Created thread %d in pool \n", n);
 #endif
@@ -196,7 +213,12 @@ int thpool_add_work(thpool_* thpool_p, void (*function_p)(void*), void* arg_p){
 /* Wait until all jobs have finished */
 void thpool_wait(thpool_* thpool_p){
 	pthread_mutex_lock(&thpool_p->thcount_lock);
-	while (thpool_p->jobqueue.len || thpool_p->num_threads_working) {
+	for (;;) {
+		pthread_mutex_lock(&thpool_p->jobqueue.rwmutex);
+		int pending = thpool_p->jobqueue.len;
+		pthread_mutex_unlock(&thpool_p->jobqueue.rwmutex);
+		if (!pending && !thpool_p->num_threads_working)
+			break;
 		pthread_cond_wait(&thpool_p->threads_all_idle, &thpool_p->thcount_lock);
 	}
 	pthread_mutex_unlock(&thpool_p->thcount_lock);
@@ -282,7 +304,7 @@ int thpool_num_threads_working(thpool_* thpool_p){
 static int thread_init (thpool_* thpool_p, struct thread** thread_p, int id){
 
 	*thread_p = (struct thread*)malloc(sizeof(struct thread));
-	if (thread_p == NULL){
+	if (*thread_p == NULL){
 		err("thread_init(): Could not allocate memory for thread\n");
 		return -1;
 	}
@@ -290,7 +312,11 @@ static int thread_init (thpool_* thpool_p, struct thread** thread_p, int id){
 	(*thread_p)->thpool_p = thpool_p;
 	(*thread_p)->id       = id;
 
-	int rc = pthread_create(&(*thread_p)->pthread, NULL, (void *)thread_do, (*thread_p));
+	if (pthread_create(&(*thread_p)->pthread, NULL, (void *)thread_do, (*thread_p)) != 0){
+		free(*thread_p);
+		*thread_p = NULL;
+		return -1;
+	}
 	pthread_detach((*thread_p)->pthread);
 	return 0;
 }
@@ -460,11 +486,8 @@ static void jobqueue_push(jobqueue* jobqueue_p, struct job* newjob){
 
 
 /* Get first job from queue(removes it from queue)
-<<<<<<< HEAD
  *
  * Notice: Caller MUST hold a mutex
-=======
->>>>>>> da2c0fe45e43ce0937f272c8cd2704bdc0afb490
  */
 static struct job* jobqueue_pull(jobqueue* jobqueue_p){
 

@@ -22,6 +22,7 @@
 #include "test_net.h"
 #include "test_stream.h"
 #include "test_os_utils.h"
+#include "test_thread_pool.h"
 #include "libp2p/utils/logger.h"
 
 struct test {
@@ -159,6 +160,7 @@ int build_test_collection() {
 	add_test("test_os_utils_filepath_join_bounds", test_os_utils_filepath_join_bounds, 1);
 	add_test("test_os_utils_strnstr_bounded", test_os_utils_strnstr_bounded, 1);
 	add_test("test_os_utils_mkdir_and_is_directory", test_os_utils_mkdir_and_is_directory, 1);
+	add_test("test_thpool_runs_jobs_and_destroys", test_thpool_runs_jobs_and_destroys, 1);
 	return 1;
 };
 
