@@ -33,7 +33,13 @@ static const int8_t b58digits_map[] = {
  */
 int libp2p_crypto_encoding_base58_decode(const char* b58, size_t base58_size, unsigned char** bin, size_t* binszp)
 {
+	if (b58 == NULL || bin == NULL || *bin == NULL || binszp == NULL)
+		return 0;
 	size_t binsz = *binszp;
+	if (binsz == 0) {
+		*binszp = 0;
+		return 1;
+	}
 	const unsigned char* b58u = (const void*)b58;
 	unsigned char* binu = *bin;
 	size_t outisz = (binsz + 3) / 4;
@@ -44,14 +50,21 @@ int libp2p_crypto_encoding_base58_decode(const char* b58, size_t base58_size, un
 	uint8_t bytesleft = binsz % 4;
 	uint32_t zeromask = bytesleft ? (0xffffffff << (bytesleft * 8)) : 0;
 	unsigned zerocount = 0;
-	size_t b58sz;
-	
-	b58sz = strlen(b58);
-	
+
+	/* Wire slices are length-delimited, not NUL-terminated; allow a single
+	 * trailing NUL (legacy callers pass strlen+1) but reject embedded NULs. */
+	size_t b58sz = strnlen(b58, base58_size);
+	if (b58sz < base58_size && b58sz + 1 < base58_size)
+		return 0;
+
 	memset(outi, 0, outisz * sizeof(*outi));
-	
-	// Leading zeros, just count
-	for (i = 0; i < b58sz && !b58digits_map[b58u[i]]; ++i) {
+
+	// Leading zeros, just count ('1' maps to 0; check high bit before table lookup)
+	for (i = 0; i < b58sz; ++i) {
+		if (b58u[i] & 0x80)
+			return 0;
+		if (b58digits_map[b58u[i]] != 0)
+			break;
 		++zerocount;
 	}
 	

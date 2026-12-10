@@ -97,6 +97,7 @@ int build_test_collection() {
 	add_test("test_base58_size", test_base58_size,1);
 	add_test("test_base58_max_size", test_base58_max_size,1);
 	add_test("test_base58_peer_address", test_base58_peer_address,1);
+	add_test("test_base58_rejects_high_bit_and_bounds", test_base58_rejects_high_bit_and_bounds,1);
 	//add_test("test_mbedtls_pk_write_key_der", func,1);
 	//add_test("test_crypto_rsa_sign", func,1);
 	add_test("test_crypto_encoding_base32_encode", test_crypto_encoding_base32_encode,1);

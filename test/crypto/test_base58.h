@@ -98,4 +98,40 @@ int test_base58_peer_address() {
 	return 1;
 }
 
+int test_base58_rejects_high_bit_and_bounds(void) {
+	unsigned char out[32];
+	unsigned char* out_p = out;
+	size_t out_len = sizeof(out);
+
+	/* High-bit byte first in leading-zero scan must not index past b58digits_map[128] */
+	const char high_bit[] = { '1', (char)0xFF, 'a' };
+	if (libp2p_crypto_encoding_base58_decode(high_bit, sizeof(high_bit), &out_p, &out_len) != 0)
+		return 0;
+
+	/* High-bit byte in main loop */
+	const char high_bit2[] = { '2', (char)0x80 };
+	out_p = out;
+	out_len = sizeof(out);
+	if (libp2p_crypto_encoding_base58_decode(high_bit2, sizeof(high_bit2), &out_p, &out_len) != 0)
+		return 0;
+
+	/* Non-NUL-terminated wire slice ("abc" -> "ZiCa") */
+	const char wire[] = { 'Z', 'i', 'C', 'a' };
+	out_p = out;
+	out_len = sizeof(out);
+	if (!libp2p_crypto_encoding_base58_decode(wire, sizeof(wire), &out_p, &out_len))
+		return 0;
+	if (out_len != 3 || memcmp(out, "abc", 3) != 0)
+		return 0;
+
+	/* Embedded NUL followed by extra bytes is invalid */
+	const char embedded_nul[] = { 'Z', 'i', '\0', 'C', 'a' };
+	out_p = out;
+	out_len = sizeof(out);
+	if (libp2p_crypto_encoding_base58_decode(embedded_nul, sizeof(embedded_nul), &out_p, &out_len) != 0)
+		return 0;
+
+	return 1;
+}
+
 #endif /* test_base58_h */
