@@ -21,6 +21,7 @@
 #include "test_yamux.h"
 #include "test_net.h"
 #include "test_stream.h"
+#include "test_os_utils.h"
 #include "libp2p/utils/logger.h"
 
 struct test {
@@ -152,6 +153,10 @@ int build_test_collection() {
 	add_test("test_yamux_client_server_multistream", test_yamux_client_server_multistream, 1);
 	add_test("test_yamux_multistream_server", test_yamux_multistream_server, 0);
 	add_test("test_yamux_multistream_client", test_yamux_multistream_client, 0);
+	add_test("test_os_utils_gmtime_utc", test_os_utils_gmtime_utc, 1);
+	add_test("test_os_utils_filepath_join_bounds", test_os_utils_filepath_join_bounds, 1);
+	add_test("test_os_utils_strnstr_bounded", test_os_utils_strnstr_bounded, 1);
+	add_test("test_os_utils_mkdir_and_is_directory", test_os_utils_mkdir_and_is_directory, 1);
 	return 1;
 };
 

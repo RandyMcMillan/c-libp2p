@@ -33,8 +33,9 @@ int os_utils_setenv(const char* variable, const char* value, int overwrite) {
 #ifdef __MINGW32__
 	return 0;
 #else
-	setenv(variable, value, overwrite);
-	return 1;
+	if (variable == NULL || value == NULL)
+		return 0;
+	return setenv(variable, value, overwrite) == 0;
 #endif
 }
 
@@ -43,9 +44,22 @@ int os_utils_setenv(const char* variable, const char* value, int overwrite) {
  * @returns the home directory
  */
 char* os_utils_get_homedir() {
+	char* env_home = getenv("HOME");
+	if (env_home != NULL && env_home[0] != '\0')
+		return env_home;
 #ifndef __MINGW32__
-	struct passwd *pw = getpwuid(getuid());
-	return pw->pw_dir;
+	static __thread char pw_home[4096];
+	struct passwd pw;
+	struct passwd *pw_result = NULL;
+	if (getpwuid_r(getuid(), &pw, pw_home, sizeof(pw_home), &pw_result) == 0 &&
+			pw_result != NULL && pw.pw_dir != NULL) {
+		size_t n = strlen(pw.pw_dir);
+		if (n >= sizeof(pw_home))
+			n = sizeof(pw_home) - 1;
+		memcpy(pw_home, pw.pw_dir, n);
+		pw_home[n] = '\0';
+		return pw_home;
+	}
 #endif
 	return ".";
 }
@@ -58,15 +72,18 @@ char* os_utils_get_homedir() {
  * @param max_len throw an error if the total is longer than max_len
  */
 int os_utils_filepath_join(const char* root, const char* extension, char* results, unsigned long max_len) {
-	if (strlen(root) + strlen(extension) + 1 > max_len)
+	if (root == NULL || extension == NULL || results == NULL)
 		return 0;
-	strncpy(results, root, strlen(root) + 1);
-	// one of these should have a slash. If not, add one
-	if (root[strlen(root)-1] != '/' && extension[0] != '/') {
-		results[strlen(root)] = '/';
-		results[strlen(root)+1] = 0;
-	}
-	strncat(results, extension, strlen(extension)+1);
+	size_t rlen = strlen(root);
+	size_t elen = strlen(extension);
+	int need_slash = (rlen > 0 && root[rlen - 1] != '/' && extension[0] != '/');
+	if (rlen + (size_t)need_slash + elen + 1 > max_len)
+		return 0;
+	memcpy(results, root, rlen);
+	size_t pos = rlen;
+	if (need_slash)
+		results[pos++] = '/';
+	memcpy(results + pos, extension, elen + 1);
 	return 1;
 }
 
@@ -93,9 +110,10 @@ int os_utils_directory_exists(const char* directory_name) {
  * @returns true(1) if file_name is a directory
  */
 int os_utils_is_directory(const char* file_name) {
+	if (file_name == NULL)
+		return 0;
 	struct stat path_stat;
-	stat(file_name, &path_stat);
-	return S_ISDIR(path_stat.st_mode) != 0;
+	return stat(file_name, &path_stat) == 0 && S_ISDIR(path_stat.st_mode) != 0;
 }
 
 int os_utils_split_filename(const char* in, char** path, char** filename) {
@@ -188,13 +206,16 @@ int os_utils_file_size(const char* path) {
  * @returns seconds since epoch
  */
 unsigned long long os_utils_gmtime() {
-	time_t local = time(NULL);
-	struct tm *gmt = gmtime(&local);
-	return (unsigned long long)mktime(gmt);
+	/* time(2) is already seconds since the Unix epoch in UTC. The previous
+	 * gmtime()+mktime() round-trip reinterpreted UTC as local time, skewing
+	 * every timestamp by the host's UTC offset (and racing gmtime's static
+	 * struct tm across threads). */
+	return (unsigned long long)time(NULL);
 }
 
 /**
- * String search for platforms without it
+ * Bounded substring search over length-delimited (not necessarily
+ * NUL-terminated) buffers such as inbound StreamMessages.
  * @haystack where to look
  * @needle what you're looking for
  * @len when to stop looking
@@ -202,21 +223,21 @@ unsigned long long os_utils_gmtime() {
  */
 char *strnstr(const char *haystack, const char *needle, size_t len)
 {
-        int i;
-        size_t needle_len;
+	if (haystack == NULL || needle == NULL)
+		return NULL;
+	size_t needle_len = strlen(needle);
+	if (needle_len == 0)
+		return (char *)haystack;
+	if (len < needle_len)
+		return NULL;
 
-        if (0 == (needle_len = strnlen(needle, len)))
-                return (char *)haystack;
-
-        for (i=0; i<=(int)(len-needle_len); i++)
-        {
-                if ((haystack[0] == needle[0]) &&
-                        (0 == strncmp(haystack, needle, needle_len)))
-                        return (char *)haystack;
-
-                haystack++;
-        }
-        return NULL;
+	for (size_t i = 0; i <= len - needle_len; i++)
+	{
+		if (haystack[i] == needle[0] &&
+				0 == memcmp(haystack + i, needle, needle_len))
+			return (char *)haystack + i;
+	}
+	return NULL;
 }
 
 /***
@@ -225,35 +246,35 @@ char *strnstr(const char *haystack, const char *needle, size_t len)
  * @returns true(1) on success, false(0) otherwise
  */
 int os_mkdir(char* dir) {
-	const mode_t mode = S_IRWXU;
-    char tmp[256];
-    char *p = NULL;
-    size_t len;
-
-    snprintf(tmp, sizeof(tmp),"%s",dir);
-    len = strlen(tmp);
-    if(tmp[len - 1] == '/')
-    		tmp[len - 1] = 0;
-	for(p = tmp + 1; *p; p++) {
-		if(*p == '/') {
-	    		*p = 0;
-#ifdef __MINGW32__
-	    		if (mkdir(tmp) != 0) {
-#else
-	    		if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
-#endif
-	    			fprintf(stderr, "Unable to create directory %s.\n", tmp);
-	    			return 0;
-	    		}
-	        *p = '/';
-	    }
-	}
-#ifdef __MINGW32__
-	if (mkdir(tmp) != 0) {
-#else
-	if (mkdir(tmp, mode) != 0) {
-#endif
+	if (dir == NULL || dir[0] == '\0')
 		return 0;
+	char *tmp = strdup(dir);
+	if (tmp == NULL)
+		return 0;
+	size_t len = strlen(tmp);
+	while (len > 1 && tmp[len - 1] == '/')
+		tmp[--len] = '\0';
+
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+#ifdef __MINGW32__
+			if (mkdir(tmp) != 0 && errno != EEXIST) {
+#else
+			if (mkdir(tmp, S_IRWXU) != 0 && errno != EEXIST) {
+#endif
+				free(tmp);
+				return 0;
+			}
+			*p = '/';
+		}
 	}
-	return 1;
+#ifdef __MINGW32__
+	int rc = mkdir(tmp);
+#else
+	int rc = mkdir(tmp, S_IRWXU);
+#endif
+	int ok = (rc == 0) || (errno == EEXIST && os_utils_is_directory(tmp));
+	free(tmp);
+	return ok;
 }
