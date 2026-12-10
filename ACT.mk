@@ -17,7 +17,7 @@ ACT_CONTAINER_ARCH ?= linux/amd64
 endif
 
 ACT_JOB ?= build
-ACT_MATRIX ?= os:ubuntu-latest
+ACT_MATRIX ?= os:ubuntu-24.04
 ACT_EXTRA_FLAGS ?=
 
 ACT_BIND ?= false
@@ -33,6 +33,7 @@ ACT_SHELL_WORKDIR ?= /workspace
 
 ACT_PLATFORM_OVERRIDES := \
 	-P ubuntu-latest=$(ACT_IMAGE) \
+	-P ubuntu-24.04=$(ACT_IMAGE) \
 	-P macos-latest=$(ACT_IMAGE)
 
 ifeq ($(strip $(ACT_CONTAINER_ARCH)),)
