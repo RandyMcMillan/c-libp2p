@@ -6,6 +6,7 @@
 #include "libp2p/crypto/key.h"
 #include "libp2p/crypto/peerutils.h"
 #include "libp2p/utils/logger.h"
+#include "multiaddr/protoutils.h"
 #include "protobuf.h"
 #include <time.h>
 #include <arpa/inet.h>
@@ -246,12 +247,23 @@ int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2
         written += bytes;
     }
 
-    /* Field 2: listenAddrs */
+    /* Field 2: listenAddrs — repeated bytes of BINARY multiaddrs
+     * (rust-libp2p strictly parses binary multiaddrs and drops the whole
+     * Identify message if given ASCII "/ip4/..." strings). */
     if (peerstore->listen_addrs) {
         for (size_t i = 0; i < peerstore->listen_addrs_count; i++) {
-            if (!protobuf_encode_length_delimited(2, WIRETYPE_LENGTH_DELIMITED,
-                                                  peerstore->listen_addrs[i], strlen(peerstore->listen_addrs[i]),
-                                                  buf + written, sizeof(buf) - written, &bytes))
+            const char* s = peerstore->listen_addrs[i];
+            uint8_t* ma_bytes = NULL;
+            size_t ma_len = 0;
+            if (!string_to_bytes(&ma_bytes, &ma_len, s, strlen(s)) || ma_bytes == NULL || ma_len == 0) {
+                free(ma_bytes);
+                continue;
+            }
+            int enc_ok = protobuf_encode_length_delimited(2, WIRETYPE_LENGTH_DELIMITED,
+                                                          (const char*)ma_bytes, ma_len,
+                                                          buf + written, sizeof(buf) - written, &bytes);
+            free(ma_bytes);
+            if (!enc_ok)
                 return 0;
             written += bytes;
         }
@@ -365,11 +377,23 @@ int libp2p_identify_receive(struct Libp2pV2Stream* stream, struct Libp2pPeer* pe
                 pos += str_len;
                 break;
 
-            case 2: /* listenAddrs */
+            case 2: /* listenAddrs (binary multiaddr bytes on the wire) */
                 if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
                     success = 0;
                 } else {
-                    add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, str_val);
+                    char* ma_str = NULL;
+                    if (bytes_to_string(&ma_str, (const uint8_t*)str_val, (int)str_len) && ma_str != NULL && ma_str[0] == '/') {
+                        /* c-multiaddr bytes_to_string appends a trailing '/' */
+                        size_t ml = strlen(ma_str);
+                        while (ml > 1 && ma_str[ml - 1] == '/')
+                            ma_str[--ml] = '\0';
+                        add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, ma_str);
+                        free(str_val);
+                    } else {
+                        free(ma_str);
+                        /* lenient fallback for peers sending ASCII strings */
+                        add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, str_val);
+                    }
                 }
                 pos += str_len;
                 break;

@@ -6,18 +6,19 @@
 #include "libp2p/peer/peerstore.h"
 #include "libp2p/crypto/key.h"
 
-int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
-                                        const char* peer_id,
-                                        const unsigned char* public_key_der,
-                                        size_t public_key_len,
-                                        char** listen_addrs,
-                                        size_t listen_addrs_count,
-                                        const unsigned char* observed_addr,
-                                        size_t observed_addr_len,
-                                        const unsigned char* peer_id_bytes,
-                                        size_t peer_id_bytes_len,
-                                        libp2p_identify_record_sign_fn record_sign,
-                                        void* record_sign_ctx) {
+int libp2p_identify_send_response_ipfs_ex(struct Libp2pV2Stream* stream,
+                                           const char* peer_id,
+                                           int key_type,
+                                           const unsigned char* public_key,
+                                           size_t public_key_len,
+                                           char** listen_addrs,
+                                           size_t listen_addrs_count,
+                                           const unsigned char* observed_addr,
+                                           size_t observed_addr_len,
+                                           const unsigned char* peer_id_bytes,
+                                           size_t peer_id_bytes_len,
+                                           libp2p_identify_record_sign_fn record_sign,
+                                           void* record_sign_ctx) {
     if (!stream)
         return 0;
 
@@ -35,12 +36,12 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
         }
     }
 
-    /* Public key (protobuf-encoded RSA) */
-    if (public_key_der && public_key_len > 0) {
+    /* Public key (protobuf PublicKey: RSA DER or raw 32-byte Ed25519) */
+    if (public_key && public_key_len > 0) {
         struct PublicKey pubkey;
         memset(&pubkey, 0, sizeof(pubkey));
-        pubkey.type = KEYTYPE_RSA;
-        pubkey.data = (unsigned char*)public_key_der;
+        pubkey.type = key_type;
+        pubkey.data = (unsigned char*)public_key;
         pubkey.data_size = public_key_len;
 
         size_t pb_len = libp2p_crypto_public_key_protobuf_encode_size(&pubkey);
@@ -107,4 +108,22 @@ int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
     int ret = libp2p_identify_send_response(stream, v2_ps);
     libp2p_v2_peerstore_free(v2_ps);
     return ret;
+}
+
+int libp2p_identify_send_response_ipfs(struct Libp2pV2Stream* stream,
+                                        const char* peer_id,
+                                        const unsigned char* public_key_der,
+                                        size_t public_key_len,
+                                        char** listen_addrs,
+                                        size_t listen_addrs_count,
+                                        const unsigned char* observed_addr,
+                                        size_t observed_addr_len,
+                                        const unsigned char* peer_id_bytes,
+                                        size_t peer_id_bytes_len,
+                                        libp2p_identify_record_sign_fn record_sign,
+                                        void* record_sign_ctx) {
+    return libp2p_identify_send_response_ipfs_ex(
+        stream, peer_id, KEYTYPE_RSA, public_key_der, public_key_len,
+        listen_addrs, listen_addrs_count, observed_addr, observed_addr_len,
+        peer_id_bytes, peer_id_bytes_len, record_sign, record_sign_ctx);
 }
