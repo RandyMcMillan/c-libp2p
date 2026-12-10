@@ -385,6 +385,14 @@ struct Libp2pV2Stream* libp2p_net_ws_dial(const char* ip_address, uint16_t port)
     return libp2p_net_ws_dial_ex(ip_address, port, 0);
 }
 
+/* Switch a dialed ws stream to text frames (nostr relays reject binary). */
+void libp2p_net_ws_stream_set_text(struct Libp2pV2Stream* stream, int text_mode) {
+    if (stream == NULL || stream->stream_context == NULL)
+        return;
+    struct ws_dial_conn *c = (struct ws_dial_conn *)stream->stream_context;
+    c->text_mode = text_mode ? 1 : 0;
+}
+
 #else /* !HAS_LIBWEBSOCKETS */
 
 struct Libp2pV2Stream* libp2p_net_ws_dial_ex(const char* host, uint16_t port, int use_tls)
@@ -404,12 +412,10 @@ struct Libp2pV2Stream* libp2p_net_ws_dial(const char* ip_address, uint16_t port)
     return NULL;
 }
 
-#endif
-
-/* Switch a dialed ws stream to text frames (nostr relays reject binary). */
-void libp2p_net_ws_stream_set_text(struct Libp2pV2Stream* stream, int text_mode) {
-    if (stream == NULL || stream->stream_context == NULL)
-        return;
-    struct ws_dial_conn *c = (struct ws_dial_conn *)stream->stream_context;
-    c->text_mode = text_mode ? 1 : 0;
+void libp2p_net_ws_stream_set_text(struct Libp2pV2Stream* stream, int text_mode)
+{
+    (void)stream;
+    (void)text_mode;
 }
+
+#endif
