@@ -100,9 +100,12 @@ int libp2p_peer_handle_connection_error(struct Libp2pPeer* peer) {
  * @returns true(1) on success, false(0) if we could not connect
  */
 int libp2p_peer_connect(const struct Dialer* dialer, struct Libp2pPeer* peer, struct Peerstore* peerstore, struct Datastore *datastore, int timeout) {
-	// fix the connection type if in an invalid state
-	if (peer->connection_type == CONNECTION_TYPE_CONNECTED && peer->sessionContext == NULL)
-		peer->connection_type = CONNECTION_TYPE_NOT_CONNECTED;
+	if (peer == NULL)
+		return 0;
+	/* Already connected (v1 SessionContext or v2 session registry): never
+	 * spawn a duplicate legacy v1 dial on top of a live v2 connection. */
+	if (peer->connection_type == CONNECTION_TYPE_CONNECTED)
+		return 1;
 	libp2p_logger_debug("peer", "Attemping to connect to %s.\n", libp2p_peer_id_to_string(peer));
 	return libp2p_conn_dialer_join_swarm(dialer, peer, timeout);
 }
@@ -198,12 +201,9 @@ char* libp2p_peer_id_to_string(const struct Libp2pPeer* in) {
  * @returns true(1) if connected
  */
 int libp2p_peer_is_connected(struct Libp2pPeer* in) {
-	if (in->connection_type == CONNECTION_TYPE_CONNECTED) {
-		if (in->sessionContext == NULL || in->sessionContext->default_stream == NULL) {
-			in->connection_type = CONNECTION_TYPE_NOT_CONNECTED;
-		}
-	}
-	return in->connection_type == CONNECTION_TYPE_CONNECTED;
+	/* v2-connected peers have no legacy SessionContext; liveness for them
+	 * lives in the v2 session registry, not in sessionContext. */
+	return in != NULL && in->connection_type == CONNECTION_TYPE_CONNECTED;
 }
 
 size_t libp2p_peer_protobuf_encode_size(struct Libp2pPeer* in) {
