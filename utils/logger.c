@@ -34,6 +34,7 @@ int libp2p_logger_free() {
 			free((char*)libp2p_utils_vector_get(logger_classes, i));
 		}
 		libp2p_utils_vector_free(logger_classes);
+		logger_classes = NULL;
 	}
 	return 1;
 }
@@ -43,9 +44,13 @@ int libp2p_logger_free() {
  * @param str the class name to watch
  */
 void libp2p_logger_add_class(const char* str) {
+	if (str == NULL)
+		return;
 	if (!libp2p_logger_initialized())
 		libp2p_logger_init();
 	char* ptr = malloc(strlen(str) + 1);
+	if (ptr == NULL)
+		return;
 	strcpy(ptr, str);
 	libp2p_utils_vector_add(logger_classes, ptr);
 }
@@ -56,6 +61,8 @@ void libp2p_logger_add_class(const char* str) {
  * @returns true(1) if found, false(0) otherwise
  */
 int libp2p_logger_watching_class(const char* str) {
+	if (logger_classes == NULL || str == NULL)
+		return 0;
 	for(int i = 0; i < logger_classes->total; i++) {
 		if (strcmp(libp2p_utils_vector_get(logger_classes, i), str) == 0)
 			return 1;
