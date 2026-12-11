@@ -322,6 +322,14 @@ static ssize_t noise_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     return -1;
 }
 
+static void noise_stream_shutdown(struct Libp2pV2Stream* stream) {
+    if (!stream)
+        return;
+    struct NoiseStreamContext* ctx = (struct NoiseStreamContext*)stream->stream_context;
+    if (ctx && ctx->raw_stream && ctx->raw_stream->shutdown)
+        ctx->raw_stream->shutdown(ctx->raw_stream);
+}
+
 static void noise_stream_close(struct Libp2pV2Stream* stream) {
     if (!stream) return;
     /* single-winner teardown — see tcp_stream_close */
@@ -775,6 +783,7 @@ struct Libp2pV2Stream* libp2p_noise_handshake_raw(struct Libp2pV2Stream* raw_str
     stream->read = noise_stream_read;
     stream->write = noise_stream_write;
     stream->close = noise_stream_close;
+    stream->shutdown = noise_stream_shutdown;
 
     return stream;
 }
@@ -985,6 +994,7 @@ struct Libp2pV2Stream* libp2p_noise_handshake_responder_raw(struct Libp2pV2Strea
     stream->read = noise_stream_read;
     stream->write = noise_stream_write;
     stream->close = noise_stream_close;
+    stream->shutdown = noise_stream_shutdown;
 
     return stream;
 }

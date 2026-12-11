@@ -257,6 +257,21 @@ static ssize_t ws_dial_stream_write(struct Libp2pV2Stream* stream, const unsigne
     return ok ? (ssize_t)sent : -1;
 }
 
+static void ws_dial_stream_shutdown(struct Libp2pV2Stream* stream)
+{
+    if (stream == NULL)
+        return;
+    struct ws_dial_conn *c = (struct ws_dial_conn *)stream->stream_context;
+    if (c == NULL)
+        return;
+    pthread_mutex_lock(&c->m);
+    c->closed = 1;
+    pthread_cond_broadcast(&c->c);
+    pthread_mutex_unlock(&c->m);
+    if (c->ctx != NULL)
+        lws_cancel_service(c->ctx);
+}
+
 static void ws_dial_stream_close(struct Libp2pV2Stream* stream)
 {
     if (stream == NULL)
@@ -365,6 +380,7 @@ struct Libp2pV2Stream* libp2p_net_ws_dial_ex(const char* host, uint16_t port, in
     stream->read = ws_dial_stream_read;
     stream->write = ws_dial_stream_write;
     stream->close = ws_dial_stream_close;
+    stream->shutdown = ws_dial_stream_shutdown;
     libp2p_v2_logger_info("ws-dial", "%s connection to %s:%u established\n",
                           use_tls ? "wss" : "ws", host, port);
     return stream;

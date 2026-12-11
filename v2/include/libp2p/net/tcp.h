@@ -10,6 +10,12 @@ struct Libp2pV2Stream {
     ssize_t (*read)(struct Libp2pV2Stream* stream, unsigned char* buf, size_t count);
     ssize_t (*write)(struct Libp2pV2Stream* stream, const unsigned char* buf, size_t count);
     void (*close)(struct Libp2pV2Stream* stream);
+    /* Optional non-freeing teardown: wakes a blocked read/write (e.g.
+     * shutdown(fd, SHUT_RDWR)) without freeing stream or stream_context.
+     * Session owners call this to interrupt their reader thread and defer
+     * ->close() (which frees the wrapper) until the reader has exited.
+     * Always NULL via calloc unless a transport implements it. */
+    void (*shutdown)(struct Libp2pV2Stream* stream);
 };
 
 struct Libp2pV2Stream* libp2p_net_tcp_wrap_fd(int fd);

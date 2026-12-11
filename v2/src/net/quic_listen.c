@@ -429,6 +429,21 @@ static ssize_t quic_listen_stream_write(struct Libp2pV2Stream *stream, const uns
     return n;
 }
 
+static void quic_listen_stream_shutdown(struct Libp2pV2Stream *stream)
+{
+    if (!stream)
+        return;
+    struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
+    if (sc && sc->listener) {
+        pthread_mutex_lock(&sc->listener->engine_lock);
+        if (sc->conn && sc->conn->conn)
+            lsquic_conn_close(sc->conn->conn);
+        if (sc->listener->engine)
+            lsquic_engine_process_conns(sc->listener->engine);
+        pthread_mutex_unlock(&sc->listener->engine_lock);
+    }
+}
+
 static void quic_listen_stream_close(struct Libp2pV2Stream *stream)
 {
     if (!stream)
@@ -621,6 +636,7 @@ struct Libp2pV2Stream* libp2p_net_quic_listener_accept(struct Libp2pQuicListener
             stream->read = quic_listen_stream_read;
             stream->write = quic_listen_stream_write;
             stream->close = quic_listen_stream_close;
+            stream->shutdown = quic_listen_stream_shutdown;
 
             quic_dbg("accepted inbound QUIC stream\n");
             return stream;
@@ -713,6 +729,7 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
     stream->read = quic_listen_stream_read;
     stream->write = quic_listen_stream_write;
     stream->close = quic_listen_stream_close;
+    stream->shutdown = quic_listen_stream_shutdown;
 
     quic_dbg("opened outbound QUIC stream on accepted connection\n");
     return stream;

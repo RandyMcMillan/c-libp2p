@@ -446,6 +446,23 @@ void libp2p_net_ws_listener_set_http_page_cb(struct WsListener *listener, libp2p
     l->page_ctx = ctx;
 }
 
+static void ws_listen_stream_shutdown(struct Libp2pV2Stream *stream) {
+    if (stream == NULL)
+        return;
+    struct ws_conn *c = (struct ws_conn *)stream->stream_context;
+    if (c == NULL)
+        return;
+    pthread_mutex_lock(&c->m);
+    c->stream_done = 1;
+    c->closed = 1;
+    pthread_cond_broadcast(&c->c);
+    if (!c->cb_done && c->wsi != NULL) {
+        c->close_req = 1;
+        lws_cancel_service(c->owner->ctx);
+    }
+    pthread_mutex_unlock(&c->m);
+}
+
 static void ws_listen_stream_close(struct Libp2pV2Stream *stream) {
     if (stream == NULL)
         return;
@@ -542,6 +559,7 @@ struct Libp2pV2Stream *libp2p_net_ws_listener_accept(struct WsListener *listener
     stream->read = ws_listen_stream_read;
     stream->write = ws_listen_stream_write;
     stream->close = ws_listen_stream_close;
+    stream->shutdown = ws_listen_stream_shutdown;
     return stream;
 }
 

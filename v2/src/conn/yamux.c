@@ -59,6 +59,7 @@ struct YamuxSession {
      * never touch the underlying stream. */
     pthread_t reader_tid;
     int reader_started;
+    int reader_joined;
     int reader_stop;
     /* Serializes whole yamux frames (header+payload) from multiple
      * writer threads (stream writes, reader-issued window updates). */
@@ -98,7 +99,26 @@ struct YamuxSession {
     int keepalive_started;
     volatile int keepalive_stop;
     uint32_t keepalive_interval_ms;
+    /* Detached underlying stream after goaway/peer-GO_AWAY: shutdown()
+     * wakes a blocked reader without freeing it; close() (which frees the
+     * wrapper) runs in yamux_session_release once the reader has exited. */
+    struct Libp2pV2Stream* closing_stream;
 };
+
+static void yamux_teardown_underlying(struct YamuxSession* session) {
+    pthread_mutex_lock(&session->write_mutex);
+    struct Libp2pV2Stream* us = session->underlying_stream;
+    session->underlying_stream = NULL;
+    if (us != NULL) {
+        if (us->shutdown != NULL) {
+            us->shutdown(us);
+            session->closing_stream = us;
+        } else {
+            us->close(us);
+        }
+    }
+    pthread_mutex_unlock(&session->write_mutex);
+}
 
 static void yamux_session_acquire(struct YamuxSession* session) {
     if (session != NULL)
@@ -122,8 +142,12 @@ static void yamux_session_release(struct YamuxSession* session) {
             pthread_join(session->keepalive_tid, NULL);
         session->keepalive_started = 0;
     }
-    if (session->underlying_stream != NULL && !session->closed)
+    if (session->closing_stream != NULL) {
+        session->closing_stream->close(session->closing_stream);
+        session->closing_stream = NULL;
+    } else if (session->underlying_stream != NULL && !session->closed) {
         session->underlying_stream->close(session->underlying_stream);
+    }
     /* Reader has exited (it holds its own session reference), so parked
      * stream contexts can be freed directly. */
     yamux_reap_graveyard(session);
@@ -171,10 +195,50 @@ struct YamuxStreamContext {
     size_t read_buffer_len;
     size_t read_buffer_pos;
     struct YamuxStreamContext* next;
+    /* Lifetime: 1 ref for the Libp2pV2Stream wrapper, 1 ref for the
+     * live-registry/graveyard slot, +1 per active read/write. `closing` is
+     * set under session->pending_mutex before unregistering so a racing
+     * read/write cannot acquire a ref on a stream being torn down. `ctx`
+     * also owns one session reference from register until final free. */
+    int ref_count;
+    int closing;
 };
+
+static void yamux_session_release(struct YamuxSession* session);
+
+static void yamux_stream_ctx_release(struct YamuxStreamContext* ctx) {
+    if (ctx == NULL)
+        return;
+    if (__sync_sub_and_fetch(&ctx->ref_count, 1) > 0)
+        return;
+    struct YamuxSession* session = ctx->session;
+    pthread_mutex_destroy(&ctx->buf_mutex);
+    pthread_cond_destroy(&ctx->buf_cond);
+    pthread_cond_destroy(&ctx->window_cond);
+    free(ctx->read_buffer);
+    free(ctx);
+    yamux_session_release(session);
+}
+
+static struct YamuxStreamContext* yamux_stream_ctx_acquire_io(struct Libp2pV2Stream* stream) {
+    if (stream == NULL || stream->stream_context == NULL)
+        return NULL;
+    struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
+    struct YamuxSession* session = ctx->session;
+    pthread_mutex_lock(&session->pending_mutex);
+    if (ctx->closing) {
+        pthread_mutex_unlock(&session->pending_mutex);
+        return NULL;
+    }
+    __sync_add_and_fetch(&ctx->ref_count, 1);
+    pthread_mutex_unlock(&session->pending_mutex);
+    return ctx;
+}
 
 static int yamux_read_full(struct Libp2pV2Stream* stream, unsigned char* buf, size_t len)
 {
+    if (stream == NULL)
+        return 0;
     size_t total = 0;
     while (total < len) {
         ssize_t ret = stream->read(stream, buf + total, len - total);
@@ -254,70 +318,85 @@ static struct YamuxPendingInbound* yamux_pending_add(struct YamuxSession* sessio
     return node;
 }
 
+/* Called only by the session reader thread: the registry ref is dropped
+ * exclusively by yamux_reap_graveyard on this same thread, so the returned
+ * pointer cannot be freed while the reader routes a frame. */
 static struct YamuxStreamContext* yamux_find_stream(struct YamuxSession* session, uint32_t stream_id) {
+    pthread_mutex_lock(&session->pending_mutex);
     struct YamuxStreamContext* cur = session->streams;
     while (cur != NULL) {
         if (cur->stream_id == stream_id)
-            return cur;
+            break;
         cur = cur->next;
     }
-    return NULL;
+    pthread_mutex_unlock(&session->pending_mutex);
+    return cur;
 }
 
 static void yamux_register_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
     pthread_mutex_init(&ctx->buf_mutex, NULL);
     pthread_cond_init(&ctx->buf_cond, NULL);
     pthread_cond_init(&ctx->window_cond, NULL);
+    ctx->ref_count = 2; /* wrapper + live-registry/graveyard */
+    ctx->closing = 0;
+    yamux_session_acquire(session);
+    pthread_mutex_lock(&session->pending_mutex);
     ctx->next = session->streams;
     session->streams = ctx;
+    pthread_mutex_unlock(&session->pending_mutex);
 }
 
-static void yamux_unregister_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
+/* Caller holds session->pending_mutex. Leaves ctx->next untouched so a
+ * concurrent yamux_find_stream walk cannot be truncated mid-list. */
+static void yamux_unregister_stream_locked(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
     struct YamuxStreamContext** cur = &session->streams;
     while (*cur != NULL) {
         if (*cur == ctx) {
             *cur = ctx->next;
-            ctx->next = NULL;
             return;
         }
         cur = &(*cur)->next;
     }
 }
 
-/* Free every parked (closed) stream context. Call ONLY from the reader
- * thread at a point where it holds no stream pointer (loop top), or at
- * session teardown after the reader has exited — that is what makes the
- * free race-free against in-flight frame routing. */
+/* Drop the registry/graveyard reference on every parked context. Actual
+ * destruction happens in yamux_stream_ctx_release once any in-flight
+ * read/write has also returned. Call ONLY from the reader thread at loop
+ * top (holding no stream pointer) or at final session teardown. */
 static void yamux_reap_graveyard(struct YamuxSession* session) {
-    /* Hold pending_mutex across the DESTROYS, not just the unlink: a
-     * concurrent libp2p_yamux_session_goaway walks the live stream list
-     * under this lock to broadcast buf_cond, and broadcasting a ctx whose
-     * cond was just destroyed is UB. */
     pthread_mutex_lock(&session->pending_mutex);
     struct YamuxStreamContext* dead = session->graveyard;
     session->graveyard = NULL;
+    pthread_mutex_unlock(&session->pending_mutex);
     while (dead != NULL) {
         struct YamuxStreamContext* next = dead->next;
-        pthread_mutex_destroy(&dead->buf_mutex);
-        pthread_cond_destroy(&dead->buf_cond);
-        pthread_cond_destroy(&dead->window_cond);
-        if (dead->read_buffer)
-            free(dead->read_buffer);
-        free(dead);
+        dead->next = NULL;
+        yamux_stream_ctx_release(dead);
         dead = next;
     }
+}
+
+static void yamux_begin_stream_close(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
+    pthread_mutex_lock(&session->pending_mutex);
+    ctx->closing = 1;
+    yamux_unregister_stream_locked(session, ctx);
     pthread_mutex_unlock(&session->pending_mutex);
 }
 
-/* Unregister and park a registered stream context for the reader to reap.
- * Every teardown path AFTER registration must go through here (never free
- * directly): the reader may hold the pointer mid-frame. */
 static void yamux_park_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx) {
-    yamux_unregister_stream(session, ctx);
     pthread_mutex_lock(&session->pending_mutex);
+    ctx->closing = 1;
+    yamux_unregister_stream_locked(session, ctx);
     ctx->next = session->graveyard;
     session->graveyard = ctx;
     pthread_mutex_unlock(&session->pending_mutex);
+}
+
+static void yamux_discard_stream(struct YamuxSession* session, struct YamuxStreamContext* ctx,
+                                 struct Libp2pV2Stream* stream) {
+    yamux_park_stream(session, ctx);
+    yamux_stream_ctx_release(ctx); /* wrapper ref */
+    free(stream);
 }
 
 /* Append an out-of-band DATA payload (seen by the accept loop while looking
@@ -394,17 +473,10 @@ static int yamux_handle_control_frame(struct YamuxSession* session, const struct
     }
 
     if (hdr->type == YAMUX_TYPE_GO_AWAY) {
-        /* single-winner with goaway()/supersede — see tcp_stream_close;
-         * the close+NULL run under write_mutex so concurrent senders
-         * (guarded in yamux_send_header_unlocked) never see a freed
-         * stream (#50 family) */
-        if (!__sync_lock_test_and_set(&session->closed, 1)) {
-            pthread_mutex_lock(&session->write_mutex);
-            if (session->underlying_stream)
-                session->underlying_stream->close(session->underlying_stream);
-            session->underlying_stream = NULL;
-            pthread_mutex_unlock(&session->write_mutex);
-        }
+        /* single-winner with goaway()/supersede; NULLs underlying_stream
+         * under write_mutex and defers close() past reader exit. */
+        if (!__sync_lock_test_and_set(&session->closed, 1))
+            yamux_teardown_underlying(session);
         return 0;
     }
 
@@ -437,18 +509,20 @@ void libp2p_yamux_bw_totals(unsigned long long* total_in, unsigned long long* to
 }
 
 static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned char* buf, size_t count) {
-    if (stream == NULL || stream->stream_context == NULL)
+    struct YamuxStreamContext* ctx = yamux_stream_ctx_acquire_io(stream);
+    if (ctx == NULL)
         return -1;
 
-    struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u count=%zu send_window=%u\n",
                           ctx->stream_id, count, ctx->send_window);
     /* A peer FIN (ctx->closed) only EOFs the read side — yamux streams are
      * half-closed, so writing must stay possible until WE send FIN or the
      * peer RSTs (both set fin_sent). @libp2p/ping relies on this: it FINs
      * immediately after sending and still expects the echo back. */
-    if (ctx->session->closed || ctx->fin_sent)
+    if (ctx->session->closed || ctx->fin_sent) {
+        yamux_stream_ctx_release(ctx);
         return -1;
+    }
 
     if (count > YAMUX_MAX_PAYLOAD)
         count = YAMUX_MAX_PAYLOAD;
@@ -467,6 +541,7 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     if (ctx->session->closed || ctx->fin_sent ||
         (ctx->closed && ctx->send_window == 0)) {
         pthread_mutex_unlock(&ctx->buf_mutex);
+        yamux_stream_ctx_release(ctx);
         return -1;
     }
     if (count > ctx->send_window)
@@ -474,14 +549,17 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     ctx->send_window -= (uint32_t)count;
     pthread_mutex_unlock(&ctx->buf_mutex);
 
-    if (count == 0)
+    if (count == 0) {
+        yamux_stream_ctx_release(ctx);
         return -1;
+    }
 
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u sending DATA header length=%zu\n",
                           ctx->stream_id, count);
     pthread_mutex_lock(&ctx->session->write_mutex);
     if (!yamux_send_header_unlocked(ctx->session, YAMUX_TYPE_DATA, 0, ctx->stream_id, (uint32_t)count)) {
         pthread_mutex_unlock(&ctx->session->write_mutex);
+        yamux_stream_ctx_release(ctx);
         return -1;
     }
 
@@ -501,24 +579,29 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
             pthread_mutex_unlock(&ctx->session->write_mutex);
             libp2p_v2_logger_info("yamux", "stream_write stream_id=%u payload write failed at %zu/%zu\n",
                                   ctx->stream_id, payload_off, count);
+            yamux_stream_ctx_release(ctx);
             return -1;
         }
         payload_off += (size_t)ret;
     }
     pthread_mutex_unlock(&ctx->session->write_mutex);
     libp2p_v2_logger_info("yamux", "stream_write stream_id=%u payload ret=%zu\n", ctx->stream_id, payload_off);
-    if (payload_off != count)
+    if (payload_off != count) {
+        yamux_stream_ctx_release(ctx);
         return -1;
+    }
 
     __sync_add_and_fetch(&g_yamux_bytes_out, (unsigned long long)count);
+    yamux_stream_ctx_release(ctx);
     return (ssize_t)count;
 }
 
 static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* buf, size_t count) {
-    if (stream == NULL || stream->stream_context == NULL || buf == NULL)
+    if (buf == NULL)
         return -1;
-
-    struct YamuxStreamContext* ctx = (struct YamuxStreamContext*)stream->stream_context;
+    struct YamuxStreamContext* ctx = yamux_stream_ctx_acquire_io(stream);
+    if (ctx == NULL)
+        return -1;
 
     /* Every session (client and server) runs the single reader thread; it
      * routes frames into per-stream buffers. Reads wait here and never touch
@@ -535,11 +618,13 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
             DBG_SCOPE("yamux_read", "stream %u: served %zu/%zu avail (pos=%zu len=%zu)\n",
                       ctx->stream_id, to_copy, avail, ctx->read_buffer_pos, ctx->read_buffer_len);
             pthread_mutex_unlock(&ctx->buf_mutex);
+            yamux_stream_ctx_release(ctx);
             return (ssize_t)to_copy;
         }
         if (ctx->closed || ctx->session->closed) {
             pthread_mutex_unlock(&ctx->buf_mutex);
             DBG_SCOPE("yamux_read", "stream %u: read on closed stream\n", ctx->stream_id);
+            yamux_stream_ctx_release(ctx);
             return -1;
         }
         DBG_SCOPE("yamux_read", "stream %u: waiting for data (pos=%zu len=%zu)\n",
@@ -560,34 +645,28 @@ static void yamux_stream_close(struct Libp2pV2Stream* stream) {
         (struct YamuxStreamContext*)__sync_lock_test_and_set(&stream->stream_context, NULL);
     if (ctx == NULL)
         return;
-    {
-        struct YamuxSession* session = ctx->session;
-        /* Send our FIN unless we already did (or the peer RST the stream) —
-         * even when ctx->closed is set from the peer's FIN: a yamux stream
-         * only fully closes once BOTH sides have sent FIN. */
-        if (!ctx->fin_sent && !session->closed && session->underlying_stream != NULL) {
-            yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
-        }
-        ctx->closed = 1;
-        /* Wake any reader blocked in yamux_stream_read on this ctx: without
-         * the broadcast a locally-closed stream whose peer sends nothing
-         * leaves the read parked on buf_cond until the session reader
-         * happens to route a frame — dispatch_close of a kad query stream
-         * mid-read never returned, which was the other half of the
-         * teardown-hang (#50 family). The ctx is parked (not freed), so
-         * the broadcast cannot race buf_cond destruction (reader reaps). */
-        DBG_SCOPE("yamux_read", "stream %u: close broadcasting (closed=%d session_closed=%d)\n",
-                  ctx->stream_id, ctx->closed, session->closed);
-        pthread_mutex_lock(&ctx->buf_mutex);
-        pthread_cond_broadcast(&ctx->buf_cond);
-        pthread_cond_broadcast(&ctx->window_cond);
-        pthread_mutex_unlock(&ctx->buf_mutex);
-        /* Do NOT free ctx here: the reader thread may hold this pointer
-         * mid-frame (no lock across routing). Park it; the reader reaps. */
-        yamux_park_stream(session, ctx);
-        yamux_session_release(session);
+    struct YamuxSession* session = ctx->session;
+    /* Gate new read/write callers out under pending_mutex before signaling. */
+    yamux_begin_stream_close(session, ctx);
+    /* Send our FIN unless we already did (or the peer RST the stream) —
+     * even when ctx->closed is set from the peer's FIN: a yamux stream
+     * only fully closes once BOTH sides have sent FIN. */
+    if (!ctx->fin_sent && !session->closed && session->underlying_stream != NULL) {
+        yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_FIN, ctx->stream_id, 0);
     }
+    /* Wake any reader blocked in yamux_stream_read on this ctx. ctx stays
+     * allocated until both the reader's graveyard reap AND every in-flight
+     * read/write have dropped their references. */
+    pthread_mutex_lock(&ctx->buf_mutex);
+    ctx->closed = 1;
+    DBG_SCOPE("yamux_read", "stream %u: close broadcasting (closed=%d session_closed=%d)\n",
+              ctx->stream_id, ctx->closed, session->closed);
+    pthread_cond_broadcast(&ctx->buf_cond);
+    pthread_cond_broadcast(&ctx->window_cond);
+    pthread_mutex_unlock(&ctx->buf_mutex);
+    yamux_park_stream(session, ctx);
     free(stream);
+    yamux_stream_ctx_release(ctx); /* wrapper ref (session ref drops with ctx) */
 }
 
 struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int is_server) {
@@ -611,6 +690,7 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         pthread_cond_init(&session->pending_cond, NULL);
         session->reader_started = 0;
         session->reader_stop = 0;
+        session->reader_joined = 0;
         pthread_mutex_init(&session->write_mutex, NULL);
         session->streams = NULL;
         session->graveyard = NULL;
@@ -623,6 +703,7 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
         session->keepalive_started = 0;
         session->keepalive_stop = 0;
         session->keepalive_interval_ms = 0;
+        session->closing_stream = NULL;
     }
     return session;
 }
@@ -804,13 +885,13 @@ static void* yamux_server_reader(void* arg) {
     libp2p_v2_logger_info("yamux", "reader exiting for session %p\n", (void*)session);
     pthread_mutex_lock(&session->pending_mutex);
     session->reader_stop = 1;
-    pthread_mutex_unlock(&session->pending_mutex);
-    pthread_cond_broadcast(&session->pending_cond);
     struct YamuxStreamContext* c = session->streams;
     for (; c != NULL; c = c->next) {
         pthread_cond_broadcast(&c->buf_cond);
         pthread_cond_broadcast(&c->window_cond);
     }
+    pthread_mutex_unlock(&session->pending_mutex);
+    pthread_cond_broadcast(&session->pending_cond);
 
     yamux_session_release(session); /* the reader's own reference */
     return NULL;
@@ -874,7 +955,6 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     stream->write = yamux_stream_write;
     stream->close = yamux_stream_close;
 
-    yamux_session_acquire(session);
     yamux_register_stream(session, ctx);
 
     /* Open the stream with a SYN-bearing WINDOW_UPDATE, exactly like
@@ -882,9 +962,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
      * delta advertised here is zero. */
     if (!yamux_send_header(session, YAMUX_TYPE_WINDOW_UPDATE,
                            YAMUX_FLAG_SYN, ctx->stream_id, 0)) {
-        yamux_park_stream(session, ctx);
-        yamux_session_release(session);
-        free(stream);
+        yamux_discard_stream(session, ctx, stream);
         return NULL;
     }
 
@@ -900,9 +978,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session) {
     while (!ctx->syn_ack_received) {
         if (ctx->closed || session->closed || session->reader_stop) {
             pthread_mutex_unlock(&ctx->buf_mutex);
-            yamux_park_stream(session, ctx);
-            yamux_session_release(session);
-            free(stream);
+            yamux_discard_stream(session, ctx, stream);
             return NULL;
         }
         if (pthread_cond_timedwait(&ctx->buf_cond, &ctx->buf_mutex, &syn_deadline) == ETIMEDOUT &&
@@ -953,7 +1029,6 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
     ctx->read_buffer_len = 0;
     ctx->read_buffer_pos = 0;
 
-    yamux_session_acquire(session);
     yamux_register_stream(session, ctx);
 
     /* Now pop THE PENDING ENTRY FOR stream_id (not blindly the head: the
@@ -975,8 +1050,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
         /* Entry vanished between peek and pop (should not happen: entries
          * are only removed here).  Unwind rather than proceed with no
          * stream state. */
-        yamux_park_stream(session, ctx);
-        yamux_session_release(session);
+        yamux_discard_stream(session, ctx, NULL);
         return NULL;
     }
 
@@ -1015,8 +1089,7 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session) 
 
     struct Libp2pV2Stream* stream = (struct Libp2pV2Stream*)calloc(1, sizeof(struct Libp2pV2Stream));
     if (stream == NULL) {
-        yamux_park_stream(session, ctx);
-        yamux_session_release(session);
+        yamux_discard_stream(session, ctx, NULL);
         return NULL;
     }
 
@@ -1136,17 +1209,13 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
      * closer is harmless; the CAS below still picks the single closer. */
     yamux_send_header(session, YAMUX_TYPE_GO_AWAY, 0, 0, code);
     /* single-winner teardown: a supersede goaway can race the reader's
-     * GO_AWAY/error path; two closers mean double close(fd) — see
-     * tcp_stream_close. close+NULL under write_mutex so guarded senders
-     * never dereference a freed stream. */
+     * GO_AWAY/error path. Detach + shutdown() under write_mutex so guarded
+     * senders never dereference a freed stream and the blocked reader wakes
+     * without its underlying stream being freed underneath it; close() runs
+     * in yamux_session_release once the reader thread has exited. */
     if (__sync_lock_test_and_set(&session->closed, 1))
         return;
-    pthread_mutex_lock(&session->write_mutex);
-    if (session->underlying_stream) {
-        session->underlying_stream->close(session->underlying_stream);
-        session->underlying_stream = NULL;
-    }
-    pthread_mutex_unlock(&session->write_mutex);
+    yamux_teardown_underlying(session);
     /* Wake every stream reader immediately: they re-check session->closed
      * when they wake and return -1 instead of waiting for the reader
      * thread's exit broadcast (which required the underlying close to
@@ -1159,6 +1228,13 @@ void libp2p_yamux_session_goaway(struct YamuxSession* session, uint32_t code)
         pthread_cond_broadcast(&c->window_cond);
     }
     pthread_mutex_unlock(&session->pending_mutex);
+    /* The reader's blocked recv was interrupted by shutdown() above and no
+     * lock is held here: join it so callers (and process exit) never race a
+     * still-running reader touching session conds or global logger state. */
+    if (session->reader_started && !pthread_equal(pthread_self(), session->reader_tid) &&
+        !__sync_lock_test_and_set(&session->reader_joined, 1)) {
+        pthread_join(session->reader_tid, NULL);
+    }
 }
 
 void libp2p_yamux_session_free(struct YamuxSession* session) {
@@ -1167,6 +1243,15 @@ void libp2p_yamux_session_free(struct YamuxSession* session) {
      * once the thread has seen the flag and exited. */
     if (session != NULL && session->keepalive_started)
         session->keepalive_stop = 1;
+    /* Once closed (local goaway or peer GO_AWAY) or stopping, the reader's
+     * recv was interrupted and it never blocks on the owner: join it here
+     * too so peer-initiated teardown is equally deterministic on return. */
+    if (session != NULL && session->reader_started &&
+        (session->closed || session->reader_stop) &&
+        !pthread_equal(pthread_self(), session->reader_tid) &&
+        !__sync_lock_test_and_set(&session->reader_joined, 1)) {
+        pthread_join(session->reader_tid, NULL);
+    }
     /* Drop the owner's reference; the struct survives until every accepted
      * or opened stream has also been closed. */
     yamux_session_release(session);

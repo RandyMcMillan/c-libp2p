@@ -336,6 +336,19 @@ static ssize_t quic_stream_write(struct Libp2pV2Stream *stream, const unsigned c
     return n;
 }
 
+static void quic_stream_shutdown(struct Libp2pV2Stream *stream)
+{
+    if (!stream)
+        return;
+    struct quic_stream_ctx *sc = (struct quic_stream_ctx *)stream->stream_context;
+    if (sc && sc->dial) {
+        if (sc->dial->conn)
+            lsquic_conn_close(sc->dial->conn);
+        if (sc->dial->engine)
+            lsquic_engine_process_conns(sc->dial->engine);
+    }
+}
+
 static void quic_stream_close(struct Libp2pV2Stream *stream)
 {
     if (!stream)
@@ -538,6 +551,7 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;
     stream->close = quic_stream_close;
+    stream->shutdown = quic_stream_shutdown;
 
     libp2p_v2_logger_info("quic", "QUIC dial to %s:%u succeeded\n", ip_address, port);
     quic_dbg("QUIC dial to %s:%u succeeded\n", ip_address, port);
@@ -597,6 +611,7 @@ struct Libp2pV2Stream* libp2p_net_quic_accept_stream(struct Libp2pV2Stream *outb
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;
     stream->close = quic_stream_close;
+    stream->shutdown = quic_stream_shutdown;
     return stream;
 }
 
@@ -647,6 +662,7 @@ struct Libp2pV2Stream* libp2p_net_quic_dial_open_stream(struct Libp2pV2Stream *e
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;
     stream->close = quic_stream_close;
+    stream->shutdown = quic_stream_shutdown;
     libp2p_v2_logger_info("quic", "opened additional outbound QUIC stream\n");
     return stream;
 }

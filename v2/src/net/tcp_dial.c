@@ -87,6 +87,17 @@ static ssize_t tcp_stream_write(struct Libp2pV2Stream* stream, const unsigned ch
     return total;
 }
 
+static void tcp_stream_shutdown(struct Libp2pV2Stream* stream) {
+    if (stream == NULL)
+        return;
+    struct tcp_stream_context* ctx = (struct tcp_stream_context*)stream->stream_context;
+    if (ctx == NULL || ctx->fd < 0)
+        return;
+    /* Wake a blocked recv() without freeing ctx/stream; the session owner
+     * calls tcp_stream_close once its reader thread has exited. */
+    shutdown(ctx->fd, SHUT_RDWR);
+}
+
 static void tcp_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
@@ -135,6 +146,7 @@ struct Libp2pV2Stream* libp2p_net_tcp_wrap_fd(int fd) {
     stream->read = tcp_stream_read;
     stream->write = tcp_stream_write;
     stream->close = tcp_stream_close;
+    stream->shutdown = tcp_stream_shutdown;
     return stream;
 }
 
@@ -191,6 +203,7 @@ struct Libp2pV2Stream* libp2p_net_tcp_dial(const char* ip_address, uint16_t port
     stream->read = tcp_stream_read;
     stream->write = tcp_stream_write;
     stream->close = tcp_stream_close;
+    stream->shutdown = tcp_stream_shutdown;
 
     return stream;
 }

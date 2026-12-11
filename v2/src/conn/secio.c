@@ -61,6 +61,14 @@ static ssize_t secio_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     return ctx->raw_stream->write(ctx->raw_stream, cipher_buf, (size_t)out_len);
 }
 
+static void secio_stream_shutdown(struct Libp2pV2Stream* stream) {
+    if (stream == NULL || stream->stream_context == NULL)
+        return;
+    struct SecioStreamContext* ctx = (struct SecioStreamContext*)stream->stream_context;
+    if (ctx->raw_stream != NULL && ctx->raw_stream->shutdown)
+        ctx->raw_stream->shutdown(ctx->raw_stream);
+}
+
 static void secio_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
@@ -128,6 +136,7 @@ struct Libp2pV2Stream* libp2p_secio_handshake(struct Libp2pV2Stream* raw_stream,
     encrypted_stream->read = secio_stream_read;
     encrypted_stream->write = secio_stream_write;
     encrypted_stream->close = secio_stream_close;
+    encrypted_stream->shutdown = secio_stream_shutdown;
 
     return encrypted_stream;
 }
