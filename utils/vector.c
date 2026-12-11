@@ -58,15 +58,13 @@ const void *libp2p_utils_vector_get(struct Libp2pVector *v, int index)
 
 void libp2p_utils_vector_delete(struct Libp2pVector *v, int index)
 {
-    if (index < 0 || index >= v->total)
+    if (v == NULL || v->items == NULL || index < 0 || index >= v->total)
         return;
 
-    v->items[index] = NULL;
-
-    for (int i = 0; i < v->total - 1; i++) {
+    for (int i = index; i < v->total - 1; i++) {
         v->items[i] = v->items[i + 1];
-        v->items[i + 1] = NULL;
     }
+    v->items[v->total - 1] = NULL;
 
     v->total--;
 
