@@ -296,8 +296,19 @@ int libp2p_net_multistream_read(void* stream_context, struct StreamMessage** res
 		libp2p_stream_message_free(rslts);
 		rslts = NULL;
 	}
-	// now get the data from the parent stream
-	int bytes_read = parent_stream->read_raw(parent_stream->stream_context, rslts->data, rslts->data_size, timeout_secs);
+	// now get the data from the parent stream (short reads are normal on
+	// stream transports like yamux/mplex; loop until the frame is complete)
+	size_t total_read = 0;
+	while (total_read < num_bytes_requested) {
+		int rr = parent_stream->read_raw(parent_stream->stream_context,
+		                                 rslts->data + total_read,
+		                                 (int)(num_bytes_requested - total_read),
+		                                 timeout_secs);
+		if (rr <= 0)
+			break;
+		total_read += (size_t)rr;
+	}
+	int bytes_read = (int)total_read;
 	if (bytes_read != num_bytes_requested) {
 		libp2p_logger_error("multistream", "read: Was supposed to read %d bytes, but read_raw returned %d.\n", num_bytes_requested, bytes_read);
 		libp2p_logger_error("multistream", "read: parent stream type=%d context=%p varint_length=%zu\n", parent_stream->stream_type, (void*)parent_stream->stream_context, varint_length);
