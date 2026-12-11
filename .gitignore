@@ -3,6 +3,7 @@
 !**/
 
 *.o
+v2/src/net/.ws_lws_flag
 .settings/language.settings.xml
 *.a
 *.so

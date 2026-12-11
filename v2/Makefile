@@ -53,7 +53,7 @@ TEST_BIN = test_v2
 
 LIB = libp2p_v2.a
 
-.PHONY: all clean test
+.PHONY: all clean test FORCE
 
 STUB_OBJ = src/stub/yamux_stub.o
 
@@ -71,8 +71,20 @@ $(TEST_BIN): $(LIB) $(TEST_SRC)
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# HAS_LIBWEBSOCKETS is keyed on $(LWS_LIB) existing at parse time. Rebuild
+# the ws objects if libwebsockets.a appears (or disappears) after a prior
+# build compiled the stubs.
+WS_LWS_STAMP = src/net/.ws_lws_flag
+
+$(WS_LWS_STAMP): FORCE
+	@printf '%s\n' '$(HAS_LIBWEBSOCKETS)' | cmp -s - $@ 2>/dev/null || printf '%s\n' '$(HAS_LIBWEBSOCKETS)' > $@
+
+src/net/ws_listen.o src/net/ws_dial.o: $(WS_LWS_STAMP)
+
+FORCE:
+
 clean:
-	rm -f $(OBJS) $(TEST_BIN) $(LIB) $(STUB_OBJ)
+	rm -f $(OBJS) $(TEST_BIN) $(LIB) $(STUB_OBJ) $(WS_LWS_STAMP)
 
 test: $(TEST_BIN)
 	./$(TEST_BIN)
