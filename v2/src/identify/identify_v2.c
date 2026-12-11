@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -319,13 +320,16 @@ int libp2p_identify_send_response(struct Libp2pV2Stream* stream, struct Libp2pV2
     return 1;
 }
 
+#define IDENTIFY_MAX_MESSAGE_SIZE (1024 * 1024)
+
 int libp2p_identify_receive(struct Libp2pV2Stream* stream, struct Libp2pPeer* peer) {
     if (!stream || !peer) return 0;
 
     /* go-libp2p sends Identify as a length-delimited (msgio) protobuf. */
     size_t msg_len = 0;
-    if (!identify_read_varint_length(stream, &msg_len) || msg_len == 0) {
-        libp2p_v2_logger_error("identify", "Failed to read Identify message length\n");
+    if (!identify_read_varint_length(stream, &msg_len) || msg_len == 0 ||
+        msg_len > IDENTIFY_MAX_MESSAGE_SIZE) {
+        libp2p_v2_logger_error("identify", "Invalid Identify message length %zu\n", msg_len);
         return 0;
     }
 
@@ -353,8 +357,8 @@ int libp2p_identify_receive(struct Libp2pV2Stream* stream, struct Libp2pPeer* pe
     int success = 1;
 
     while (pos < msg_len) {
-        int field_no;
-        enum WireType field_type;
+        int field_no = 0;
+        enum WireType field_type = 0;
         size_t field_bytes = 0;
 
         if (!protobuf_decode_field_and_type(buf + pos, (int)(msg_len - pos), &field_no, &field_type, &field_bytes)) {
@@ -363,123 +367,140 @@ int libp2p_identify_receive(struct Libp2pV2Stream* stream, struct Libp2pPeer* pe
         }
         pos += field_bytes;
 
-        char* str_val = NULL;
-        size_t str_len = 0;
+        if (field_no >= 1 && field_no <= 6) {
+            if (field_type != WIRETYPE_LENGTH_DELIMITED) {
+                success = 0;
+                break;
+            }
+            char* str_val = NULL;
+            size_t str_len = 0;
+            size_t consumed = 0;
+            if (!protobuf_decode_length_delimited(buf + pos, msg_len - pos, &str_val, &str_len, &consumed)) {
+                success = 0;
+                break;
+            }
+            pos += consumed;
 
-        switch (field_no) {
-            case 1: /* publicKey */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
+            switch (field_no) {
+                case 1: /* publicKey */
+                    free(info->public_key);
                     info->public_key = str_val;
                     info->public_key_len = str_len;
-                }
-                pos += str_len;
-                break;
+                    break;
 
-            case 2: /* listenAddrs (binary multiaddr bytes on the wire) */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
+                case 2: { /* listenAddrs (binary multiaddr bytes on the wire) */
                     char* ma_str = NULL;
-                    if (bytes_to_string(&ma_str, (const uint8_t*)str_val, (int)str_len) && ma_str != NULL && ma_str[0] == '/') {
+                    if (str_len > 0 && str_len <= INT32_MAX &&
+                        bytes_to_string(&ma_str, (const uint8_t*)str_val, (int)str_len) && ma_str != NULL && ma_str[0] == '/') {
                         /* c-multiaddr bytes_to_string appends a trailing '/' */
                         size_t ml = strlen(ma_str);
                         while (ml > 1 && ma_str[ml - 1] == '/')
                             ma_str[--ml] = '\0';
-                        add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, ma_str);
-                        free(str_val);
+                        if (!add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, ma_str)) {
+                            free(ma_str);
+                            free(str_val);
+                            success = 0;
+                        } else {
+                            free(str_val);
+                        }
                     } else {
                         free(ma_str);
                         /* lenient fallback for peers sending ASCII strings */
-                        add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, str_val);
+                        if (!add_string_to_array(&info->listen_addrs, &info->listen_addrs_count, str_val)) {
+                            free(str_val);
+                            success = 0;
+                        }
                     }
+                    break;
                 }
-                pos += str_len;
-                break;
 
-            case 3: /* protocols */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
-                    add_string_to_array(&info->protocols, &info->protocols_count, str_val);
-                }
-                pos += str_len;
-                break;
+                case 3: /* protocols */
+                    if (!add_string_to_array(&info->protocols, &info->protocols_count, str_val)) {
+                        free(str_val);
+                        success = 0;
+                    }
+                    break;
 
-            case 4: /* observedAddr */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
+                case 4: /* observedAddr */
+                    free(info->observed_addr);
                     info->observed_addr = str_val;
                     info->observed_addr_len = str_len;
-                }
-                pos += str_len;
-                break;
+                    break;
 
-            case 5: /* protocolVersion */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
+                case 5: /* protocolVersion */
+                    free(info->protocol_version);
                     info->protocol_version = str_val;
-                }
-                pos += str_len;
-                break;
+                    break;
 
-            case 6: /* agentVersion */
-                if (!protobuf_decode_string(buf + pos, msg_len - pos, &str_val, &str_len)) {
-                    success = 0;
-                } else {
+                case 6: /* agentVersion */
+                    free(info->agent_version);
                     info->agent_version = str_val;
-                }
-                pos += str_len;
-                break;
-
-            default:
-                /* Skip unknown fields (length-delimited) */
-                if (field_type == WIRETYPE_LENGTH_DELIMITED) {
-                    size_t skip_len = 0;
-                    char* skip = NULL;
-                    protobuf_decode_string(buf + pos, msg_len - pos, &skip, &skip_len);
-                    if (skip) free(skip);
-                    pos += skip_len;
-                }
-                break;
+                    break;
+            }
+            if (!success) break;
+            continue;
         }
 
-        if (!success) break;
+        /* Skip unknown fields by wire type (varint, bytes, 64-bit, 32-bit). */
+        if (field_type == WIRETYPE_VARINT) {
+            unsigned long long dummy = 0;
+            if (!protobuf_decode_varint(buf + pos, msg_len - pos, &dummy, &field_bytes)) {
+                success = 0;
+                break;
+            }
+        } else if (field_type == WIRETYPE_LENGTH_DELIMITED) {
+            size_t skip_len = 0;
+            char* skip = NULL;
+            if (!protobuf_decode_length_delimited(buf + pos, msg_len - pos, &skip, &skip_len, &field_bytes)) {
+                success = 0;
+                break;
+            }
+            free(skip);
+        } else if (field_type == WIRETYPE_64BIT && msg_len - pos >= 8) {
+            field_bytes = 8;
+        } else if (field_type == WIRETYPE_32BIT && msg_len - pos >= 4) {
+            field_bytes = 4;
+        } else {
+            success = 0;
+            break;
+        }
+        pos += field_bytes;
     }
 
     if (success) {
         libp2p_v2_logger_info("identify", "Received identify from peer: agent=%s proto=%s\n",
                            info->agent_version ? info->agent_version : "?",
                            info->protocol_version ? info->protocol_version : "?");
-        /* Populate peer from public_key and listen_addrs */
-        if (peer != NULL && info->public_key != NULL && info->public_key_len > 0) {
+        if (info->public_key != NULL && info->public_key_len > 0) {
             struct PublicKey* pubkey = NULL;
             if (libp2p_crypto_public_key_protobuf_decode((unsigned char*)info->public_key, info->public_key_len, &pubkey)) {
                 char* peer_id = NULL;
                 if (libp2p_crypto_public_key_to_peer_id(pubkey, &peer_id) && peer_id != NULL) {
-                    if (peer->peer_id != NULL)
-                        free(peer->peer_id);
+                    free(peer->peer_id);
                     peer->peer_id = peer_id;
                 }
                 libp2p_crypto_public_key_free(pubkey);
             }
-            if (info->listen_addrs != NULL && info->listen_addrs_count > 0) {
-                for (size_t i = 0; i < info->listen_addrs_count; i++) {
-                    struct MultiAddress* ma = libp2p_multiaddr_new_from_string(info->listen_addrs[i]);
-                    if (ma != NULL) {
-                        struct Libp2pLinkedList* node = (struct Libp2pLinkedList*)malloc(sizeof(struct Libp2pLinkedList));
-                        if (node != NULL) {
-                            node->item = ma;
-                            node->next = peer->addr_head;
-                            peer->addr_head = node;
-                        } else {
-                            libp2p_multiaddr_free(ma);
-                        }
-                    }
+        }
+        if (info->listen_addrs != NULL && info->listen_addrs_count > 0) {
+            struct Libp2pLinkedList* tail = peer->addr_head;
+            while (tail != NULL && tail->next != NULL)
+                tail = tail->next;
+            for (size_t i = 0; i < info->listen_addrs_count; i++) {
+                struct MultiAddress* ma = libp2p_multiaddr_new_from_string(info->listen_addrs[i]);
+                if (ma == NULL)
+                    continue;
+                struct Libp2pLinkedList* node = (struct Libp2pLinkedList*)calloc(1, sizeof(struct Libp2pLinkedList));
+                if (node == NULL) {
+                    libp2p_multiaddr_free(ma);
+                    continue;
                 }
+                node->item = ma;
+                if (tail == NULL)
+                    peer->addr_head = node;
+                else
+                    tail->next = node;
+                tail = node;
             }
         }
     }

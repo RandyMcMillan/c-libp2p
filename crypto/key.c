@@ -72,46 +72,83 @@ int libp2p_crypto_public_key_protobuf_encode(const struct PublicKey* in, unsigne
  * @param out the pointer to the struct PublicKey that will be allocated
  * @returns true(1) on success, otherwise false(0)
  */
-int libp2p_crypto_public_key_protobuf_decode(unsigned char* buffer, size_t buffer_length, struct PublicKey** out) {
+static int key_skip_unknown_field(const unsigned char* buf, size_t remaining, enum WireType field_type, size_t* consumed) {
+	if (field_type == WIRETYPE_VARINT) {
+		unsigned long long dummy = 0;
+		return protobuf_decode_varint(buf, remaining, &dummy, consumed);
+	}
+	if (field_type == WIRETYPE_LENGTH_DELIMITED) {
+		char* skip = NULL;
+		size_t skip_len = 0;
+		int ok = protobuf_decode_length_delimited(buf, remaining, &skip, &skip_len, consumed);
+		free(skip);
+		return ok;
+	}
+	if (field_type == WIRETYPE_64BIT && remaining >= 8) {
+		*consumed = 8;
+		return 1;
+	}
+	if (field_type == WIRETYPE_32BIT && remaining >= 4) {
+		*consumed = 4;
+		return 1;
+	}
+	return 0;
+}
 
-	// first field is type (RSA vs ED25519)
-	// second field is the public key
+int libp2p_crypto_public_key_protobuf_decode(unsigned char* buffer, size_t buffer_length, struct PublicKey** out) {
+	if (out == NULL || (buffer == NULL && buffer_length > 0))
+		return 0;
+	*out = NULL;
+	struct PublicKey* key = libp2p_crypto_public_key_new();
+	if (key == NULL)
+		return 0;
 
 	size_t pos = 0;
-	int retVal = 0;
-
-	if ( (*out = libp2p_crypto_public_key_new()) == NULL)
-		goto exit;
-
-	while(pos < buffer_length) {
+	while (pos < buffer_length) {
 		size_t bytes_read = 0;
-		int field_no;
-		enum WireType field_type;
-		if (protobuf_decode_field_and_type(&buffer[pos], buffer_length, &field_no, &field_type, &bytes_read) == 0) {
-			goto exit;
-		}
+		int field_no = 0;
+		enum WireType field_type = 0;
+		if (!protobuf_decode_field_and_type(&buffer[pos], buffer_length - pos, &field_no, &field_type, &bytes_read))
+			goto fail;
 		pos += bytes_read;
-		switch(field_no) {
-			case (1): // type
-				if (protobuf_decode_varint(&buffer[pos], buffer_length - pos, (long long unsigned int*)&((*out)->type), &bytes_read) == 0)
-					goto exit;
+		switch (field_no) {
+			case (1): {
+				unsigned long long t = 0;
+				if (field_type != WIRETYPE_VARINT ||
+				    !protobuf_decode_varint(&buffer[pos], buffer_length - pos, &t, &bytes_read) || t > KEYTYPE_ECDSA)
+					goto fail;
+				key->type = (enum KeyType)t;
 				pos += bytes_read;
 				break;
-			case (2): // key
-				if (protobuf_decode_length_delimited(&buffer[pos], buffer_length - pos, (char**)&((*out)->data), &((*out)->data_size), &bytes_read) == 0)
-					goto exit;
+			}
+			case (2): {
+				unsigned char* data = NULL;
+				size_t data_size = 0;
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&buffer[pos], buffer_length - pos, (char**)&data, &data_size, &bytes_read))
+					goto fail;
+				free(key->data);
+				key->data = data;
+				key->data_size = data_size;
+				pos += bytes_read;
+				break;
+			}
+			default:
+				if (!key_skip_unknown_field(&buffer[pos], buffer_length - pos, field_type, &bytes_read))
+					goto fail;
 				pos += bytes_read;
 				break;
 		}
 	}
 
-	retVal = 1;
+	if (key->data == NULL || key->data_size == 0 || key->type > KEYTYPE_ECDSA)
+		goto fail;
+	*out = key;
+	return 1;
 
-exit:
-	if (retVal == 0) {
-		libp2p_crypto_public_key_free(*out);
-	}
-	return retVal;
+fail:
+	libp2p_crypto_public_key_free(key);
+	return 0;
 }
 
 struct PrivateKey* libp2p_crypto_private_key_new() {
@@ -173,45 +210,59 @@ int libp2p_crypto_private_key_protobuf_encode(const struct PrivateKey* in, unsig
  * @returns true(1) on success, otherwise false(0)
  */
 int libp2p_crypto_private_key_protobuf_decode(unsigned char* buffer, size_t buffer_length, struct PrivateKey** out) {
-
-	// first field is type (RSA vs ED25519)
-	// second field is the public key
+	if (out == NULL || (buffer == NULL && buffer_length > 0))
+		return 0;
+	*out = NULL;
+	struct PrivateKey* key = libp2p_crypto_private_key_new();
+	if (key == NULL)
+		return 0;
 
 	size_t pos = 0;
-	int retVal = 0;
-
-	if ( (*out = libp2p_crypto_private_key_new()) == NULL)
-		goto exit;
-
-	while(pos < buffer_length) {
+	while (pos < buffer_length) {
 		size_t bytes_read = 0;
-		int field_no;
-		enum WireType field_type;
-		if (protobuf_decode_field_and_type(&buffer[pos], buffer_length, &field_no, &field_type, &bytes_read) == 0) {
-			goto exit;
-		}
+		int field_no = 0;
+		enum WireType field_type = 0;
+		if (!protobuf_decode_field_and_type(&buffer[pos], buffer_length - pos, &field_no, &field_type, &bytes_read))
+			goto fail;
 		pos += bytes_read;
-		switch(field_no) {
-			case (1): // type
-				if (protobuf_decode_varint(&buffer[pos], buffer_length - pos, (long long unsigned int*)&((*out)->type), &bytes_read) == 0)
-					goto exit;
+		switch (field_no) {
+			case (1): {
+				unsigned long long t = 0;
+				if (field_type != WIRETYPE_VARINT ||
+				    !protobuf_decode_varint(&buffer[pos], buffer_length - pos, &t, &bytes_read) || t > KEYTYPE_ECDSA)
+					goto fail;
+				key->type = (enum KeyType)t;
 				pos += bytes_read;
 				break;
-			case (2): // key
-				if (protobuf_decode_length_delimited(&buffer[pos], buffer_length - pos, (char**)&((*out)->data), &((*out)->data_size), &bytes_read) == 0)
-					goto exit;
+			}
+			case (2): {
+				unsigned char* data = NULL;
+				size_t data_size = 0;
+				if (field_type != WIRETYPE_LENGTH_DELIMITED ||
+				    !protobuf_decode_length_delimited(&buffer[pos], buffer_length - pos, (char**)&data, &data_size, &bytes_read))
+					goto fail;
+				free(key->data);
+				key->data = data;
+				key->data_size = data_size;
+				pos += bytes_read;
+				break;
+			}
+			default:
+				if (!key_skip_unknown_field(&buffer[pos], buffer_length - pos, field_type, &bytes_read))
+					goto fail;
 				pos += bytes_read;
 				break;
 		}
 	}
 
-	retVal = 1;
+	if (key->data == NULL || key->data_size == 0 || key->type > KEYTYPE_ECDSA)
+		goto fail;
+	*out = key;
+	return 1;
 
-exit:
-	if (retVal == 0) {
-		libp2p_crypto_private_key_free(*out);
-	}
-	return retVal;
+fail:
+	libp2p_crypto_private_key_free(key);
+	return 0;
 }
 
 /**
@@ -221,6 +272,9 @@ exit:
  * @returns true(1) on success, otherwise false(0)
  */
 int libp2p_crypto_public_key_to_peer_id(struct PublicKey* public_key, char** peer_id) {
+	if (public_key == NULL || peer_id == NULL || public_key->data == NULL ||
+	    public_key->data_size == 0 || public_key->type > KEYTYPE_ECDSA)
+		return 0;
 
 	/* Peer IDs are a base58-encoded multihash of the protobuf public key.
 	 * Per the libp2p peer-id spec, keys whose protobuf encoding fits in one
@@ -229,9 +283,21 @@ int libp2p_crypto_public_key_to_peer_id(struct PublicKey* public_key, char** pee
 	 * (e.g. RSA) use SHA2-256 ("Qm..." form).  The previous implementation
 	 * always used SHA2-256, producing wrong IDs for Ed25519 peers. */
 	size_t protobuf_len = libp2p_crypto_public_key_protobuf_encode_size(public_key);
-	unsigned char protobuf[protobuf_len];
+	unsigned char stack_protobuf[4096];
+	unsigned char* protobuf = stack_protobuf;
+	if (protobuf_len > sizeof(stack_protobuf)) {
+		protobuf = (unsigned char*)malloc(protobuf_len);
+		if (protobuf == NULL)
+			return 0;
+	}
 
-	libp2p_crypto_public_key_protobuf_encode(public_key, protobuf, protobuf_len, &protobuf_len);
+	if (!libp2p_crypto_public_key_protobuf_encode(public_key, protobuf, protobuf_len, &protobuf_len)) {
+		if (protobuf != stack_protobuf)
+			free(protobuf);
+		return 0;
+	}
+	if (protobuf != stack_protobuf)
+		free(protobuf);
 
 	unsigned char mhbuf[protobuf_len + 8];
 	int mhlen;
