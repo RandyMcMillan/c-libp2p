@@ -184,6 +184,11 @@ struct YamuxStreamContext {
      * buf_mutex; buf_cond signals arriving payload (reader -> stream read). */
     pthread_mutex_t buf_mutex;
     pthread_cond_t buf_cond;
+    /* Optional absolute CLOCK_REALTIME read deadline (guarded by buf_mutex).
+     * Used by request/response protocols (e.g. DHT queries) so an
+     * unresponsive peer cannot park a reader forever. */
+    struct timespec read_deadline;
+    int has_read_deadline;
     /* Writer side flow control: a DATA write larger than send_window must
      * BLOCK until the peer's WINDOW_UPDATE credits it (go-yamux semantics).
      * Returning "would block" instead truncated messages just over the
@@ -339,6 +344,7 @@ static void yamux_register_stream(struct YamuxSession* session, struct YamuxStre
     pthread_cond_init(&ctx->window_cond, NULL);
     ctx->ref_count = 2; /* wrapper + live-registry/graveyard */
     ctx->closing = 0;
+    ctx->has_read_deadline = 0;
     yamux_session_acquire(session);
     pthread_mutex_lock(&session->pending_mutex);
     ctx->next = session->streams;
@@ -596,6 +602,30 @@ static ssize_t yamux_stream_write(struct Libp2pV2Stream* stream, const unsigned 
     return (ssize_t)count;
 }
 
+void libp2p_yamux_stream_set_read_timeout(struct Libp2pV2Stream* stream, int timeout_ms) {
+    if (stream == NULL)
+        return;
+    struct YamuxStreamContext* ctx = yamux_stream_ctx_acquire_io(stream);
+    if (ctx == NULL)
+        return;
+    pthread_mutex_lock(&ctx->buf_mutex);
+    if (timeout_ms > 0) {
+        clock_gettime(CLOCK_REALTIME, &ctx->read_deadline);
+        ctx->read_deadline.tv_sec += timeout_ms / 1000;
+        ctx->read_deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (ctx->read_deadline.tv_nsec >= 1000000000L) {
+            ctx->read_deadline.tv_sec += 1;
+            ctx->read_deadline.tv_nsec -= 1000000000L;
+        }
+        ctx->has_read_deadline = 1;
+    } else {
+        ctx->has_read_deadline = 0;
+    }
+    pthread_cond_broadcast(&ctx->buf_cond);
+    pthread_mutex_unlock(&ctx->buf_mutex);
+    yamux_stream_ctx_release(ctx);
+}
+
 static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* buf, size_t count) {
     if (buf == NULL)
         return -1;
@@ -629,7 +659,17 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
         }
         DBG_SCOPE("yamux_read", "stream %u: waiting for data (pos=%zu len=%zu)\n",
                   ctx->stream_id, ctx->read_buffer_pos, ctx->read_buffer_len);
-        pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
+        if (ctx->has_read_deadline) {
+            int rc = pthread_cond_timedwait(&ctx->buf_cond, &ctx->buf_mutex, &ctx->read_deadline);
+            if (rc == ETIMEDOUT && ctx->read_buffer_pos >= ctx->read_buffer_len && !ctx->closed) {
+                pthread_mutex_unlock(&ctx->buf_mutex);
+                DBG_SCOPE("yamux_read", "stream %u: read deadline exceeded\n", ctx->stream_id);
+                yamux_stream_ctx_release(ctx);
+                return -1;
+            }
+        } else {
+            pthread_cond_wait(&ctx->buf_cond, &ctx->buf_mutex);
+        }
         DBG_SCOPE("yamux_read", "stream %u: woke from buf_cond (closed=%d session_closed=%d pos=%zu len=%zu)\n",
                   ctx->stream_id, ctx->closed, ctx->session->closed,
                   ctx->read_buffer_pos, ctx->read_buffer_len);

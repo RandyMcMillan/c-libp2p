@@ -10,6 +10,9 @@ struct YamuxSession* libp2p_yamux_session_new(struct Libp2pV2Stream* stream, int
 /* Process-wide v2 payload byte totals (stats/bw endpoint, #42c). */
 void libp2p_yamux_bw_totals(unsigned long long* total_in, unsigned long long* total_out);struct Libp2pV2Stream* libp2p_yamux_stream_open(struct YamuxSession* session);
 struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session);
+/* Set (timeout_ms > 0) or clear (timeout_ms <= 0) a per-stream read deadline
+ * relative to now; a read that hits the deadline returns -1. */
+void libp2p_yamux_stream_set_read_timeout(struct Libp2pV2Stream* stream, int timeout_ms);
 void libp2p_yamux_session_free(struct YamuxSession* session);
 
 /**
