@@ -54,6 +54,7 @@ struct Peerstore* libp2p_peerstore_new(const struct Libp2pPeer* local_peer) {
 	if (out != NULL) {
 		out->head_entry = NULL;
 		out->last_entry = NULL;
+		out->kbuckets = libp2p_kbucket_table_new(local_peer);
 		// now add this peer as the first entry
 		libp2p_peerstore_add_peer(out, local_peer);
 	}
@@ -78,6 +79,7 @@ int libp2p_peerstore_free(struct Peerstore* in) {
 		}
 		// now free the linked list entries
 		libp2p_utils_linked_list_free(in->head_entry);
+		libp2p_kbucket_table_free(in->kbuckets);
 		// and finally the peerstore itself
 		free(in);
 	}
@@ -106,6 +108,8 @@ int libp2p_peerstore_add_peer_entry(struct Peerstore* peerstore, struct PeerEntr
 		peerstore->last_entry->next = new_item;
 		peerstore->last_entry = new_item;
 	}
+	if (peer_entry->peer != NULL && !peer_entry->peer->is_local && peer_entry->peer->id != NULL)
+		libp2p_kbucket_add(peerstore->kbuckets, (const unsigned char*)peer_entry->peer->id, peer_entry->peer->id_size);
 	return 1;
 }
 
@@ -166,6 +170,8 @@ int libp2p_peerstore_add_peer(struct Peerstore* peerstore, const struct Libp2pPe
 		 * candidate seeding filters on it. Only upgrade, never downgrade. */
 		if (peer->connection_type == CONNECTION_TYPE_CONNECTED && peer_entry->peer != NULL)
 			peer_entry->peer->connection_type = CONNECTION_TYPE_CONNECTED;
+		if (!peer->is_local && peer->id != NULL)
+			libp2p_kbucket_add(peerstore->kbuckets, (const unsigned char*)peer->id, peer->id_size);
 		return 1;
 	}
 

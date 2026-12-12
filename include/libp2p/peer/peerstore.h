@@ -2,6 +2,7 @@
 
 #include "libp2p/utils/linked_list.h"
 #include "libp2p/peer/peer.h"
+#include "libp2p/routing/kbucket.h"
 
 /**
  * Structures and functions to implement a storage area for peers and
@@ -26,6 +27,8 @@ struct PeerEntry {
 struct Peerstore {
 	struct Libp2pLinkedList* head_entry;
 	struct Libp2pLinkedList* last_entry;
+	/* Kademlia K-bucket routing table (NULL when local_peer is unknown). */
+	struct KBucketTable* kbuckets;
 };
 
 struct PeerEntry* libp2p_peer_entry_new();
