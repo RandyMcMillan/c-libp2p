@@ -75,7 +75,11 @@ static ssize_t tcp_stream_write(struct Libp2pV2Stream* stream, const unsigned ch
         return -1;
     ssize_t total = 0;
     while ((size_t)total < count) {
+#ifdef MSG_NOSIGNAL
+        ssize_t ret = send(ctx->fd, buf + total, count - total, MSG_NOSIGNAL);
+#else
         ssize_t ret = send(ctx->fd, buf + total, count - total, 0);
+#endif
         if (ret < 0) {
             if (errno == EINTR)
                 continue;

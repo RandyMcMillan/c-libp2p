@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -21,6 +22,8 @@
 
 #define QUIC_DIAL_TIMEOUT_MS 30000
 #define QUIC_READ_TIMEOUT_MS 30000
+
+struct quic_stream_ctx;
 
 struct quic_dial_ctx {
     lsquic_engine_t *engine;
@@ -39,13 +42,48 @@ struct quic_dial_ctx {
     int outbound_ready;
     int inbound_ready;
     int error;
+    pthread_mutex_t lock;
+    int closed; /* engine torn down; all streams inert */
+    int ref_count; /* owner + 1 per open stream */
+    struct quic_stream_ctx *streams;
 };
 
 struct quic_stream_ctx {
     struct quic_dial_ctx *dial;
     lsquic_stream_t *ls_stream;
-    int owns_dial; /* true for the outbound stream; frees engine on close */
+    struct quic_stream_ctx *next;
 };
+
+static void quic_dial_retain(struct quic_dial_ctx *dial)
+{
+    pthread_mutex_lock(&dial->lock);
+    dial->ref_count++;
+    pthread_mutex_unlock(&dial->lock);
+}
+
+static void quic_dial_release(struct quic_dial_ctx *dial)
+{
+    pthread_mutex_lock(&dial->lock);
+    int left = --dial->ref_count;
+    pthread_mutex_unlock(&dial->lock);
+    if (left > 0)
+        return;
+    if (dial->conn)
+        lsquic_conn_close(dial->conn);
+    if (dial->engine) {
+        lsquic_engine_process_conns(dial->engine);
+        if (lsquic_engine_has_unsent_packets(dial->engine))
+            lsquic_engine_send_unsent_packets(dial->engine);
+        lsquic_engine_destroy(dial->engine);
+        dial->engine = NULL;
+    }
+    if (dial->udp_fd >= 0)
+        close(dial->udp_fd);
+    libp2p_tls_identity_free(dial->tls_identity);
+    free(dial->expected_peer_id);
+    pthread_mutex_destroy(&dial->lock);
+    free(dial);
+}
 
 static int quic_debug_scope_enabled(void)
 {
@@ -92,10 +130,16 @@ static void quic_process_incoming(struct quic_dial_ctx *dial, int max_wait_ms)
 
 static void quic_drive_engine(struct quic_dial_ctx *dial, int max_wait_ms)
 {
-    lsquic_engine_process_conns(dial->engine);
+    pthread_mutex_lock(&dial->lock);
+    if (!dial->closed && dial->engine)
+        lsquic_engine_process_conns(dial->engine);
+    pthread_mutex_unlock(&dial->lock);
     if (max_wait_ms > 0)
         quic_process_incoming(dial, max_wait_ms);
-    lsquic_engine_process_conns(dial->engine);
+    pthread_mutex_lock(&dial->lock);
+    if (!dial->closed && dial->engine)
+        lsquic_engine_process_conns(dial->engine);
+    pthread_mutex_unlock(&dial->lock);
 }
 
 static int quic_packets_out(void *ctx, const struct lsquic_out_spec *specs,
@@ -179,6 +223,8 @@ static void quic_on_conn_closed(lsquic_conn_t *c)
     dial->conn = NULL;
     dial->outbound_stream = NULL;
     dial->inbound_stream = NULL;
+    for (struct quic_stream_ctx *sc = dial->streams; sc; sc = sc->next)
+        sc->ls_stream = NULL;
     libp2p_v2_logger_info("quic", "QUIC connection closed\n");
     quic_dbg("QUIC connection closed\n");
 }
@@ -262,6 +308,9 @@ static void quic_on_close(lsquic_stream_t *s, lsquic_stream_ctx_t *h)
         dial->outbound_stream = NULL;
     if (dial->inbound_stream == s)
         dial->inbound_stream = NULL;
+    for (struct quic_stream_ctx *sc = dial->streams; sc; sc = sc->next)
+        if (sc->ls_stream == s)
+            sc->ls_stream = NULL;
 }
 
 static const struct lsquic_stream_if quic_stream_if = {
@@ -277,38 +326,39 @@ static const struct lsquic_stream_if quic_stream_if = {
 static ssize_t quic_stream_read(struct Libp2pV2Stream *stream, unsigned char *buf, size_t count)
 {
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)stream->stream_context;
-    if (!sc || !sc->ls_stream)
+    if (!sc || !sc->dial)
         return -1;
-
-    lsquic_stream_wantread(sc->ls_stream, 1);
-    ssize_t n = lsquic_stream_read(sc->ls_stream, buf, count);
-    if (n > 0)
-        return n;
-
-    /* lsquic returns -1/EAGAIN when no data is available yet.  Treat that the
-     * same as zero and poll for QUIC_READ_TIMEOUT_MS before giving up. */
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        libp2p_v2_logger_error("quic", "lsquic_stream_read error: %s\n", strerror(errno));
-        return -1;
-    }
-
-    /* No buffered data: drive the engine until data arrives or timeout.
-     * Re-enable read interest before each poll and before each read so that
-     * an on_read callback that fires while we are between reads cannot leave
-     * the stream without read interest. */
     struct quic_dial_ctx *dial = sc->dial;
     int waited = 0;
-    while (waited < QUIC_READ_TIMEOUT_MS) {
+    for (;;) {
+        pthread_mutex_lock(&dial->lock);
+        if (dial->closed || !dial->engine || !sc->ls_stream) {
+            pthread_mutex_unlock(&dial->lock);
+            return -1;
+        }
         lsquic_stream_wantread(sc->ls_stream, 1);
+        ssize_t n = lsquic_stream_read(sc->ls_stream, buf, count);
+        if (n > 0) {
+            pthread_mutex_unlock(&dial->lock);
+            return n;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            libp2p_v2_logger_error("quic", "lsquic_stream_read error: %s\n", strerror(errno));
+            pthread_mutex_unlock(&dial->lock);
+            return -1;
+        }
         lsquic_engine_process_conns(dial->engine);
         lsquic_stream_wantread(sc->ls_stream, 1);
         n = lsquic_stream_read(sc->ls_stream, buf, count);
+        pthread_mutex_unlock(&dial->lock);
         if (n > 0)
             return n;
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             libp2p_v2_logger_error("quic", "lsquic_stream_read error after poll: %s\n", strerror(errno));
             return -1;
         }
+        if (waited >= QUIC_READ_TIMEOUT_MS)
+            break;
         quic_process_incoming(dial, 10);
         waited += 10;
     }
@@ -319,20 +369,27 @@ static ssize_t quic_stream_read(struct Libp2pV2Stream *stream, unsigned char *bu
 static ssize_t quic_stream_write(struct Libp2pV2Stream *stream, const unsigned char *buf, size_t count)
 {
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)stream->stream_context;
-    if (!sc || !sc->ls_stream)
+    if (!sc || !sc->dial)
         return -1;
 
+    struct quic_dial_ctx *dial = sc->dial;
+    pthread_mutex_lock(&dial->lock);
+    if (dial->closed || !dial->engine || !sc->ls_stream) {
+        pthread_mutex_unlock(&dial->lock);
+        return -1;
+    }
     lsquic_stream_wantwrite(sc->ls_stream, 1);
     ssize_t n = lsquic_stream_write(sc->ls_stream, buf, count);
     if (n > 0) {
         lsquic_stream_flush(sc->ls_stream);
-        lsquic_engine_process_conns(sc->dial->engine);
+        lsquic_engine_process_conns(dial->engine);
         libp2p_v2_logger_info("quic", "stream wrote %zd/%zu bytes\n", n, count);
     } else if (n < 0) {
         libp2p_v2_logger_error("quic", "lsquic_stream_write failed: %s\n", strerror(errno));
     } else {
         libp2p_v2_logger_info("quic", "lsquic_stream_write returned 0 for %zu bytes\n", count);
     }
+    pthread_mutex_unlock(&dial->lock);
     return n;
 }
 
@@ -342,10 +399,14 @@ static void quic_stream_shutdown(struct Libp2pV2Stream *stream)
         return;
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)stream->stream_context;
     if (sc && sc->dial) {
-        if (sc->dial->conn)
-            lsquic_conn_close(sc->dial->conn);
-        if (sc->dial->engine)
-            lsquic_engine_process_conns(sc->dial->engine);
+        struct quic_dial_ctx *dial = sc->dial;
+        pthread_mutex_lock(&dial->lock);
+        if (!dial->closed && dial->engine) {
+            if (dial->conn)
+                lsquic_conn_close(dial->conn);
+            lsquic_engine_process_conns(dial->engine);
+        }
+        pthread_mutex_unlock(&dial->lock);
     }
 }
 
@@ -355,31 +416,32 @@ static void quic_stream_close(struct Libp2pV2Stream *stream)
         return;
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)stream->stream_context;
     if (sc) {
+        struct quic_dial_ctx *dial = sc->dial;
         /* Only close streams lsquic still owns (on_close clears the rest).
          * Disable read interest before closing so that the subsequent
          * lsquic_engine_process_conns() does not deliver on_read callbacks for
          * a stream that is already closing; keep write interest so the STREAM
          * FIN can be flushed. */
-        if (sc->ls_stream && sc->dial &&
-            (sc->dial->outbound_stream == sc->ls_stream ||
-             sc->dial->inbound_stream == sc->ls_stream)) {
-            lsquic_stream_wantread(sc->ls_stream, 0);
-            lsquic_stream_close(sc->ls_stream);
+        pthread_mutex_lock(&dial->lock);
+        if (!dial->closed && dial->engine) {
+            if (sc->ls_stream) {
+                lsquic_stream_wantread(sc->ls_stream, 0);
+                lsquic_stream_close(sc->ls_stream);
+            }
+            lsquic_engine_process_conns(dial->engine);
         }
-        if (sc->dial && sc->dial->engine)
-            lsquic_engine_process_conns(sc->dial->engine);
-        if (sc->dial && sc->owns_dial) {
-            if (sc->dial->conn)
-                lsquic_conn_close(sc->dial->conn);
-            if (sc->dial->engine)
-                lsquic_engine_destroy(sc->dial->engine);
-            if (sc->dial->udp_fd >= 0)
-                close(sc->dial->udp_fd);
-            libp2p_tls_identity_free(sc->dial->tls_identity);
-            free(sc->dial->expected_peer_id);
-            free(sc->dial);
+        struct quic_stream_ctx **pp = &dial->streams;
+        while (*pp) {
+            if (*pp == sc) {
+                *pp = sc->next;
+                break;
+            }
+            pp = &(*pp)->next;
         }
+        sc->ls_stream = NULL;
+        pthread_mutex_unlock(&dial->lock);
         free(sc);
+        quic_dial_release(dial);
     }
     free(stream);
 }
@@ -437,6 +499,8 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
     if (!dial)
         return NULL;
     dial->udp_fd = -1;
+    dial->ref_count = 1;
+    pthread_mutex_init(&dial->lock, NULL);
     dial->callbacks = callbacks;
     if (expected_peer_id) {
         dial->expected_peer_id = strdup(expected_peer_id);
@@ -538,15 +602,17 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)calloc(1, sizeof(*sc));
     if (!sc)
         goto err;
-    sc->dial = dial;
-    sc->ls_stream = dial->outbound_stream;
-    sc->owns_dial = 1;
 
     struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
     if (!stream) {
         free(sc);
         goto err;
     }
+    /* The initial dial reference transfers to the first stream. */
+    sc->dial = dial;
+    sc->ls_stream = dial->outbound_stream;
+    sc->next = dial->streams;
+    dial->streams = sc;
     stream->stream_context = sc;
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;
@@ -559,19 +625,12 @@ struct Libp2pV2Stream* libp2p_net_quic_dial(const char *ip_address, uint16_t por
 
 err:
     if (dial) {
+        dial->closed = 1;
         if (dial->outbound_stream)
             lsquic_stream_close(dial->outbound_stream);
         if (dial->inbound_stream)
             lsquic_stream_close(dial->inbound_stream);
-        if (dial->conn)
-            lsquic_conn_close(dial->conn);
-        if (dial->engine)
-            lsquic_engine_destroy(dial->engine);
-        if (dial->udp_fd >= 0)
-            close(dial->udp_fd);
-        libp2p_tls_identity_free(dial->tls_identity);
-        free(dial->expected_peer_id);
-        free(dial);
+        quic_dial_release(dial);
     }
     return NULL;
 }
@@ -586,27 +645,39 @@ struct Libp2pV2Stream* libp2p_net_quic_accept_stream(struct Libp2pV2Stream *outb
     struct quic_dial_ctx *dial = out_sc->dial;
 
     int waited = 0;
-    while (waited < QUIC_DIAL_TIMEOUT_MS) {
-        if (dial->inbound_ready)
+    for (;;) {
+        pthread_mutex_lock(&dial->lock);
+        int ready = !dial->closed && dial->inbound_ready && dial->inbound_stream != NULL;
+        int dead = dial->closed || !dial->conn;
+        pthread_mutex_unlock(&dial->lock);
+        if (ready || dead || waited >= QUIC_DIAL_TIMEOUT_MS)
             break;
         quic_drive_engine(dial, 10);
         waited += 10;
     }
-    if (!dial->inbound_ready)
-        return NULL;
 
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)calloc(1, sizeof(*sc));
     if (!sc)
         return NULL;
-    sc->dial = dial;
-    sc->ls_stream = dial->inbound_stream;
-    sc->owns_dial = 0;
-
     struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
     if (!stream) {
         free(sc);
         return NULL;
     }
+    pthread_mutex_lock(&dial->lock);
+    if (dial->closed || !dial->inbound_ready || !dial->inbound_stream) {
+        pthread_mutex_unlock(&dial->lock);
+        free(sc);
+        free(stream);
+        return NULL;
+    }
+    sc->dial = dial;
+    sc->ls_stream = dial->inbound_stream;
+    sc->next = dial->streams;
+    dial->streams = sc;
+    dial->ref_count++;
+    pthread_mutex_unlock(&dial->lock);
+
     stream->stream_context = sc;
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;
@@ -624,40 +695,53 @@ struct Libp2pV2Stream* libp2p_net_quic_dial_open_stream(struct Libp2pV2Stream *e
     if (!existing_sc || !existing_sc->dial)
         return NULL;
     struct quic_dial_ctx *dial = existing_sc->dial;
-    if (!dial->conn)
-        return NULL;
 
-    /* The first outbound stream (from the dial) OWNS the dial context: its
-     * close tears down the connection and engine.  Extra streams must not
-     * own it, and the caller must keep the owning stream alive until the
-     * connection is no longer needed.  The ctx's outbound slot is reused:
-     * callers open one extra stream at a time. */
+    pthread_mutex_lock(&dial->lock);
+    if (dial->closed || !dial->conn) {
+        pthread_mutex_unlock(&dial->lock);
+        return NULL;
+    }
+    /* Extra streams share the refcounted dial context, so the connection and
+     * engine stay alive until the LAST stream (in any order) closes. */
     dial->outbound_stream = NULL;
     dial->outbound_ready = 0;
     lsquic_conn_make_stream(dial->conn);
+    pthread_mutex_unlock(&dial->lock);
 
     int waited = 0;
-    while (waited < QUIC_DIAL_TIMEOUT_MS) {
-        if (dial->outbound_ready)
+    for (;;) {
+        pthread_mutex_lock(&dial->lock);
+        int ready = !dial->closed && dial->outbound_ready && dial->outbound_stream != NULL;
+        int dead = dial->closed || !dial->conn;
+        pthread_mutex_unlock(&dial->lock);
+        if (ready || dead || waited >= QUIC_DIAL_TIMEOUT_MS)
             break;
         quic_drive_engine(dial, 10);
         waited += 10;
     }
-    if (!dial->outbound_ready || !dial->outbound_stream)
-        return NULL;
 
     struct quic_stream_ctx *sc = (struct quic_stream_ctx *)calloc(1, sizeof(*sc));
     if (!sc)
         return NULL;
-    sc->dial = dial;
-    sc->ls_stream = dial->outbound_stream;
-    sc->owns_dial = 0;
-
     struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
     if (!stream) {
         free(sc);
         return NULL;
     }
+    pthread_mutex_lock(&dial->lock);
+    if (dial->closed || !dial->outbound_ready || !dial->outbound_stream) {
+        pthread_mutex_unlock(&dial->lock);
+        free(sc);
+        free(stream);
+        return NULL;
+    }
+    sc->dial = dial;
+    sc->ls_stream = dial->outbound_stream;
+    sc->next = dial->streams;
+    dial->streams = sc;
+    dial->ref_count++;
+    pthread_mutex_unlock(&dial->lock);
+
     stream->stream_context = sc;
     stream->read = quic_stream_read;
     stream->write = quic_stream_write;

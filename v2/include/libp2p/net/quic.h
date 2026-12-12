@@ -70,7 +70,27 @@ struct Libp2pQuicListener* libp2p_net_quic_listener_new(const char *ip_address, 
 struct Libp2pV2Stream* libp2p_net_quic_listener_accept(struct Libp2pQuicListener *listener);
 
 /**
- * Destroy a QUIC listener and close all associated resources.
+ * Return the local UDP port bound by the listener (useful with port 0).
+ */
+uint16_t libp2p_net_quic_listener_port(const struct Libp2pQuicListener *listener);
+
+/**
+ * Signal a QUIC listener to stop accepting and wake blocked accept/read
+ * loops. Idempotent and safe to call from another thread. The listener is
+ * not freed until libp2p_net_quic_listener_free(); accepted streams hold a
+ * reference and become inert once the engine is torn down.
+ */
+void libp2p_net_quic_listener_stop(struct Libp2pQuicListener *listener);
+
+/**
+ * Return non-zero once libp2p_net_quic_listener_stop() has been called.
+ */
+int libp2p_net_quic_listener_is_shutting_down(const struct Libp2pQuicListener *listener);
+
+/**
+ * Stop the listener, tear down its lsquic engine, and release the owner's
+ * reference. Safe even while accepted streams are still open on other
+ * threads (their read/write/close calls fail cleanly and free on close).
  */
 void libp2p_net_quic_listener_free(struct Libp2pQuicListener *listener);
 

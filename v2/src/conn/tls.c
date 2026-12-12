@@ -392,6 +392,15 @@ struct Libp2pTlsIdentity* libp2p_tls_identity_new(void *private_key,
 
     SSL_CTX_set_min_proto_version(identity->ssl_ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(identity->ssl_ctx, TLS1_3_VERSION);
+    /* BoringSSL defaults to X25519MLKEM768, inflating the ClientHello to
+     * ~1.5 KB (two QUIC Initial packets). lsquic's retry-token packet
+     * splitter drops multi-packet Initials, and multi-packet Initials risk
+     * fragmentation on WAN paths. Match go-libp2p's groups so the
+     * ClientHello fits in a single 1200-byte datagram. */
+    if (SSL_CTX_set1_groups_list(identity->ssl_ctx, "X25519:P-256:P-384") != 1) {
+        tls_dbg("failed to set TLS groups list\n");
+        goto err;
+    }
     /* Server mode relies on this OpenSSL verify callback because lsquic only
      * installs its custom verify callback for client-side IETF QUIC sessions.
      * The callback performs libp2p peer-certificate verification and returns

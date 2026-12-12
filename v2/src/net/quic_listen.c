@@ -24,33 +24,38 @@
 #define QUIC_LISTEN_ACCEPT_TIMEOUT_MS 30000
 #define QUIC_LISTEN_READ_TIMEOUT_MS   30000
 
+struct quic_listen_stream_ctx;
+
 struct quic_listen_conn {
     lsquic_conn_t *conn;
     int handshake_status; /* 0 = pending, 1 = ok, -1 = failed */
     int stream_ready;
     int expecting_outbound;
     int ref_count;
+    int in_pending; /* linked in listener->pending; lock */
     lsquic_stream_t *stream;
     /* Peer ID learned from the peer's Identify response (or TLS); owned,
      * freed with the conn.  Used by the dispatch layer so protocol handlers
      * (bitswap) can attribute requests to a peer. */
     char *peer_id;
+    struct Libp2pQuicListener *listener;
+    struct quic_listen_stream_ctx *streams; /* live app streams; engine_lock */
     struct quic_listen_conn *next;
 };
 
 struct Libp2pQuicListener {
     lsquic_engine_t *engine;
+    int engine_stopped; /* engine_lock: engine torn down, streams inert */
     int udp_fd;
     struct sockaddr_storage local_addr;
     socklen_t local_addr_len;
     struct Libp2pTlsIdentity *tls_identity;
     const noise_identity_callbacks_t *callbacks;
     pthread_mutex_t lock;
-    /* Serializes every lsquic_engine_* call.  lsquic engines are not
-     * thread-safe, but stream read/write/close run on the dispatch handler
-     * threads while accept pumps the engine on the listener thread — without
-     * this lock the engine corrupts and the daemon segfaults (observed after
-     * the first successful QUIC ping). */
+    /* Serializes every lsquic_engine_* / lsquic_stream_* / lsquic_conn_*
+     * call. lsquic engines are not thread-safe, but stream read/write/close
+     * run on dispatch handler threads while accept pumps the engine on the
+     * listener thread. Lock order is ALWAYS engine_lock -> lock. */
     pthread_mutex_t engine_lock;
     /* FIFO of peer IDs reported by the TLS verify callback for handshakes on
      * this listener.  Both the callback and on_new_stream run under
@@ -62,22 +67,79 @@ struct Libp2pQuicListener {
     char **verified_peers;
     size_t verified_peers_count;
     size_t verified_peers_cap;
-    struct quic_listen_conn *pending;
-    int shutting_down;
+    struct quic_listen_conn *pending; /* lock */
+    int shutting_down;                /* lock */
+    int ref_count;                    /* lock; 1 for owner + 1 per stream */
 };
 
 struct quic_listen_stream_ctx {
     struct Libp2pQuicListener *listener;
     struct quic_listen_conn *conn;
     lsquic_stream_t *ls_stream;
+    struct quic_listen_stream_ctx *conn_next;
 };
 
-static void quic_listen_conn_release(struct quic_listen_conn *conn)
+static void listener_retain(struct Libp2pQuicListener *listener)
+{
+    pthread_mutex_lock(&listener->lock);
+    listener->ref_count++;
+    pthread_mutex_unlock(&listener->lock);
+}
+
+static void listener_release(struct Libp2pQuicListener *listener)
+{
+    pthread_mutex_lock(&listener->lock);
+    int left = --listener->ref_count;
+    pthread_mutex_unlock(&listener->lock);
+    if (left > 0)
+        return;
+    if (listener->udp_fd >= 0)
+        close(listener->udp_fd);
+    pthread_mutex_destroy(&listener->engine_lock);
+    pthread_mutex_destroy(&listener->lock);
+    free(listener);
+}
+
+/* Drops either the pending-list reference (from_pending=1, from
+ * on_conn_closed) or a stream's reference (from_pending=0, from stream
+ * close/error). A conn checked out by accept() is not in pending, so
+ * on_conn_closed must not consume its stream reference. */
+static void quic_listen_conn_release(struct Libp2pQuicListener *listener,
+                                     struct quic_listen_conn *conn,
+                                     int from_pending)
 {
     if (!conn)
         return;
-    conn->ref_count--;
-    if (conn->ref_count <= 0) {
+    pthread_mutex_lock(&listener->lock);
+    if (from_pending) {
+        if (!conn->in_pending) {
+            pthread_mutex_unlock(&listener->lock);
+            return;
+        }
+        conn->in_pending = 0;
+        struct quic_listen_conn **pp = &listener->pending;
+        while (*pp) {
+            if (*pp == conn) {
+                *pp = conn->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    int dead = (--conn->ref_count <= 0);
+    if (dead && conn->in_pending) {
+        conn->in_pending = 0;
+        struct quic_listen_conn **pp = &listener->pending;
+        while (*pp) {
+            if (*pp == conn) {
+                *pp = conn->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&listener->lock);
+    if (dead) {
         free(conn->peer_id);
         free(conn);
     }
@@ -91,19 +153,11 @@ static void quic_listen_conn_release(struct quic_listen_conn *conn)
 static void listener_reinsert_pending(struct Libp2pQuicListener *listener,
                                       struct quic_listen_conn *conn)
 {
-    if (!listener || !conn || conn->ref_count <= 0)
+    if (!listener || !conn)
         return;
     pthread_mutex_lock(&listener->lock);
-    struct quic_listen_conn *curr = listener->pending;
-    int present = 0;
-    while (curr) {
-        if (curr == conn) {
-            present = 1;
-            break;
-        }
-        curr = curr->next;
-    }
-    if (!present) {
+    if (!conn->in_pending && conn->ref_count > 0) {
+        conn->in_pending = 1;
         conn->next = listener->pending;
         listener->pending = conn;
         conn->ref_count++;
@@ -204,8 +258,11 @@ static int quic_listen_packets_out(void *ctx, const struct lsquic_out_spec *spec
     return total;
 }
 
-/* Caller must hold listener->engine_lock. */
-static void quic_listener_pump_locked(struct Libp2pQuicListener *listener, int max_wait_ms)
+/* Waits on udp_fd WITHOUT engine_lock (udp_fd stays open until the last
+ * listener reference drops), then takes engine_lock only to feed lsquic.
+ * Holding engine_lock across select() used to stall stream writers/readers
+ * behind every 10 ms accept/read poll cycle. */
+static void quic_listener_pump(struct Libp2pQuicListener *listener, int max_wait_ms)
 {
     fd_set rfds;
     FD_ZERO(&rfds);
@@ -215,30 +272,23 @@ static void quic_listener_pump_locked(struct Libp2pQuicListener *listener, int m
     tv.tv_usec = (max_wait_ms % 1000) * 1000;
 
     int r = select(listener->udp_fd + 1, &rfds, NULL, NULL, &tv);
-    if (r > 0) {
-        unsigned char buf[4096];
-        struct sockaddr_storage peer;
-        socklen_t peer_len = sizeof(peer);
-        ssize_t n = recvfrom(listener->udp_fd, buf, sizeof(buf), 0,
-                             (struct sockaddr *)&peer, &peer_len);
-        if (n > 0) {
+    unsigned char buf[4096];
+    struct sockaddr_storage peer;
+    socklen_t peer_len = sizeof(peer);
+    ssize_t n = -1;
+    if (r > 0)
+        n = recvfrom(listener->udp_fd, buf, sizeof(buf), 0,
+                     (struct sockaddr *)&peer, &peer_len);
+
+    pthread_mutex_lock(&listener->engine_lock);
+    if (listener->engine && !listener->engine_stopped) {
+        if (n > 0)
             lsquic_engine_packet_in(listener->engine, buf, (size_t)n,
                                     (struct sockaddr *)&listener->local_addr,
                                     (struct sockaddr *)&peer, listener, 0);
-        }
+        lsquic_engine_process_conns(listener->engine);
     }
-    lsquic_engine_process_conns(listener->engine);
-}
-
-static void quic_listener_pump(struct Libp2pQuicListener *listener, int max_wait_ms)
-{
-    pthread_mutex_lock(&listener->engine_lock);
-    quic_listener_pump_locked(listener, max_wait_ms);
     pthread_mutex_unlock(&listener->engine_lock);
-    /* The accept loop relocks immediately after each pump; without a yield
-     * an unfair mutex lets that thread win every acquisition and the
-     * dispatch handler threads starve (observed: ping pong took 13.8 s and
-     * could stall indefinitely behind the listener's 10 ms pump cycles). */
     sched_yield();
 }
 
@@ -254,6 +304,13 @@ static lsquic_conn_ctx_t *quic_listen_on_new_conn(void *stream_if_ctx, lsquic_co
     conn->ref_count = 1;
 
     pthread_mutex_lock(&listener->lock);
+    if (listener->shutting_down) {
+        pthread_mutex_unlock(&listener->lock);
+        free(conn);
+        return NULL;
+    }
+    conn->listener = listener;
+    conn->in_pending = 1;
     conn->next = listener->pending;
     listener->pending = conn;
     pthread_mutex_unlock(&listener->lock);
@@ -271,9 +328,13 @@ static void quic_listen_on_conn_closed(lsquic_conn_t *c)
     struct quic_listen_conn *conn = (struct quic_listen_conn *)conn_ctx;
     conn->handshake_status = -1;
     conn->conn = NULL;
+    conn->stream = NULL;
+    conn->stream_ready = 0;
+    for (struct quic_listen_stream_ctx *sc = conn->streams; sc; sc = sc->conn_next)
+        sc->ls_stream = NULL;
     libp2p_v2_logger_info("quic-listen", "QUIC connection closed\n");
     quic_dbg("QUIC connection closed\n");
-    quic_listen_conn_release(conn);
+    quic_listen_conn_release(conn->listener, conn, 1);
 }
 
 static void quic_listen_on_hsk_done(lsquic_conn_t *c, enum lsquic_hsk_status s)
@@ -349,8 +410,18 @@ static void quic_listen_on_write(lsquic_stream_t *s, lsquic_stream_ctx_t *h)
 
 static void quic_listen_on_close(lsquic_stream_t *s, lsquic_stream_ctx_t *h)
 {
-    (void)s;
-    (void)h;
+    struct quic_listen_conn *lc = (struct quic_listen_conn *)h;
+    if (!lc)
+        return;
+    if (lc->stream == s) {
+        lc->stream = NULL;
+        lc->stream_ready = 0;
+    }
+    /* lsquic owns and frees the stream after this callback; make sure no
+     * app stream context can call lsquic_stream_* on it afterwards. */
+    for (struct quic_listen_stream_ctx *sc = lc->streams; sc; sc = sc->conn_next)
+        if (sc->ls_stream == s)
+            sc->ls_stream = NULL;
 }
 
 static const struct lsquic_stream_if quic_listen_stream_if = {
@@ -366,45 +437,45 @@ static const struct lsquic_stream_if quic_listen_stream_if = {
 static ssize_t quic_listen_stream_read(struct Libp2pV2Stream *stream, unsigned char *buf, size_t count)
 {
     struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
-    if (!sc || !sc->ls_stream)
+    if (!sc || !sc->listener)
         return -1;
-
-    /* Serialize all engine access (see engine_lock in Libp2pQuicListener).
-     * May block up to QUIC_LISTEN_READ_TIMEOUT_MS while pumping for data. */
-    pthread_mutex_lock(&sc->listener->engine_lock);
-
-    lsquic_stream_wantread(sc->ls_stream, 1);
-    ssize_t n = lsquic_stream_read(sc->ls_stream, buf, count);
-    if (n > 0) {
-        pthread_mutex_unlock(&sc->listener->engine_lock);
-        return n;
-    }
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error: %s\n", strerror(errno));
-        pthread_mutex_unlock(&sc->listener->engine_lock);
-        return -1;
-    }
 
     struct Libp2pQuicListener *listener = sc->listener;
     int waited = 0;
-    while (waited < QUIC_LISTEN_READ_TIMEOUT_MS) {
+    for (;;) {
+        pthread_mutex_lock(&listener->engine_lock);
+        if (listener->engine_stopped || !listener->engine || !sc->ls_stream) {
+            pthread_mutex_unlock(&listener->engine_lock);
+            return -1;
+        }
         lsquic_stream_wantread(sc->ls_stream, 1);
-        lsquic_engine_process_conns(listener->engine);
-        lsquic_stream_wantread(sc->ls_stream, 1);
-        n = lsquic_stream_read(sc->ls_stream, buf, count);
+        ssize_t n = lsquic_stream_read(sc->ls_stream, buf, count);
         if (n > 0) {
             pthread_mutex_unlock(&listener->engine_lock);
             return n;
         }
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error after poll: %s\n", strerror(errno));
+            libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error: %s\n", strerror(errno));
             pthread_mutex_unlock(&listener->engine_lock);
             return -1;
         }
-        quic_listener_pump_locked(listener, 10);
+        lsquic_engine_process_conns(listener->engine);
+        lsquic_stream_wantread(sc->ls_stream, 1);
+        n = lsquic_stream_read(sc->ls_stream, buf, count);
+        pthread_mutex_unlock(&listener->engine_lock);
+        if (n > 0)
+            return n;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            libp2p_v2_logger_error("quic-listen", "lsquic_stream_read error after poll: %s\n", strerror(errno));
+            return -1;
+        }
+        if (waited >= QUIC_LISTEN_READ_TIMEOUT_MS)
+            break;
+        if (libp2p_net_quic_listener_is_shutting_down(listener))
+            return -1;
+        quic_listener_pump(listener, 10);
         waited += 10;
     }
-    pthread_mutex_unlock(&listener->engine_lock);
     libp2p_v2_logger_info("quic-listen", "stream read timed out after %d ms\n", QUIC_LISTEN_READ_TIMEOUT_MS);
     return 0;
 }
@@ -412,20 +483,25 @@ static ssize_t quic_listen_stream_read(struct Libp2pV2Stream *stream, unsigned c
 static ssize_t quic_listen_stream_write(struct Libp2pV2Stream *stream, const unsigned char *buf, size_t count)
 {
     struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
-    if (!sc || !sc->ls_stream)
+    if (!sc || !sc->listener)
         return -1;
 
-    pthread_mutex_lock(&sc->listener->engine_lock);
+    struct Libp2pQuicListener *listener = sc->listener;
+    pthread_mutex_lock(&listener->engine_lock);
+    if (listener->engine_stopped || !listener->engine || !sc->ls_stream) {
+        pthread_mutex_unlock(&listener->engine_lock);
+        return -1;
+    }
     lsquic_stream_wantwrite(sc->ls_stream, 1);
     ssize_t n = lsquic_stream_write(sc->ls_stream, buf, count);
     if (n > 0) {
         lsquic_stream_flush(sc->ls_stream);
-        lsquic_engine_process_conns(sc->listener->engine);
+        lsquic_engine_process_conns(listener->engine);
         libp2p_v2_logger_info("quic-listen", "stream wrote %zd/%zu bytes\n", n, count);
     } else if (n < 0) {
         libp2p_v2_logger_error("quic-listen", "lsquic_stream_write failed: %s\n", strerror(errno));
     }
-    pthread_mutex_unlock(&sc->listener->engine_lock);
+    pthread_mutex_unlock(&listener->engine_lock);
     return n;
 }
 
@@ -435,12 +511,14 @@ static void quic_listen_stream_shutdown(struct Libp2pV2Stream *stream)
         return;
     struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
     if (sc && sc->listener) {
-        pthread_mutex_lock(&sc->listener->engine_lock);
-        if (sc->conn && sc->conn->conn)
-            lsquic_conn_close(sc->conn->conn);
-        if (sc->listener->engine)
-            lsquic_engine_process_conns(sc->listener->engine);
-        pthread_mutex_unlock(&sc->listener->engine_lock);
+        struct Libp2pQuicListener *listener = sc->listener;
+        pthread_mutex_lock(&listener->engine_lock);
+        if (!listener->engine_stopped && listener->engine) {
+            if (sc->conn && sc->conn->conn)
+                lsquic_conn_close(sc->conn->conn);
+            lsquic_engine_process_conns(listener->engine);
+        }
+        pthread_mutex_unlock(&listener->engine_lock);
     }
 }
 
@@ -450,45 +528,57 @@ static void quic_listen_stream_close(struct Libp2pV2Stream *stream)
         return;
     struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
     if (sc) {
+        struct Libp2pQuicListener *listener = sc->listener;
+        struct quic_listen_conn *lc = sc->conn;
         /* Disable read interest before closing so that the subsequent
          * lsquic_engine_process_conns() does not deliver on_read callbacks for
          * a stream that is already closing; keep write interest so the STREAM
          * FIN can be flushed. */
-        int engine_locked = 0;
-        if (sc->listener) {
-            pthread_mutex_lock(&sc->listener->engine_lock);
-            engine_locked = 1;
+        pthread_mutex_lock(&listener->engine_lock);
+        if (!listener->engine_stopped && listener->engine) {
+            if (sc->ls_stream) {
+                lsquic_stream_wantread(sc->ls_stream, 0);
+                lsquic_stream_close(sc->ls_stream);
+            }
+            lsquic_engine_process_conns(listener->engine);
         }
-        if (sc->ls_stream) {
-            lsquic_stream_wantread(sc->ls_stream, 0);
-            lsquic_stream_close(sc->ls_stream);
+        if (lc) {
+            struct quic_listen_stream_ctx **pp = &lc->streams;
+            while (*pp) {
+                if (*pp == sc) {
+                    *pp = sc->conn_next;
+                    break;
+                }
+                pp = &(*pp)->conn_next;
+            }
         }
-        if (sc->listener && sc->listener->engine)
-            lsquic_engine_process_conns(sc->listener->engine);
-        if (engine_locked)
-            pthread_mutex_unlock(&sc->listener->engine_lock);
-        if (sc->conn) {
-            sc->conn->stream_ready = 0;
-            int quic_conn_alive = (sc->conn->conn != NULL && sc->conn->handshake_status != -1);
-            /* Re-link before dropping our reference: reinsert takes its own
-             * reference, so the conn cannot be freed in between. */
+        sc->ls_stream = NULL;
+        if (lc) {
+            lc->stream_ready = 0;
+            int quic_conn_alive = (lc->conn != NULL && lc->handshake_status != -1 && !listener->engine_stopped);
+            /* Re-link before dropping our reference, still under engine_lock
+             * so on_conn_closed cannot free lc in between. */
             if (quic_conn_alive)
-                listener_reinsert_pending(sc->listener, sc->conn);
-            quic_listen_conn_release(sc->conn);
+                listener_reinsert_pending(listener, lc);
+            quic_listen_conn_release(listener, lc, 0);
         }
+        pthread_mutex_unlock(&listener->engine_lock);
         free(sc);
+        listener_release(listener);
     }
     free(stream);
 }
 
+/* Unlinks a ready conn from pending; its pending reference transfers to the
+ * caller (which must quic_listen_conn_release(..., 0) it). Caller holds lock. */
 static struct quic_listen_conn *listener_find_ready(struct Libp2pQuicListener *listener)
 {
     struct quic_listen_conn **curr = &listener->pending;
     while (*curr) {
         struct quic_listen_conn *c = *curr;
-        if (c->handshake_status == 1 && c->stream_ready) {
+        if (c->handshake_status == 1 && c->stream_ready && c->stream) {
             *curr = c->next;
-            c->ref_count++;
+            c->in_pending = 0;
             return c;
         }
         curr = &c->next;
@@ -507,6 +597,7 @@ struct Libp2pQuicListener* libp2p_net_quic_listener_new(const char *ip_address, 
     if (!listener)
         return NULL;
     listener->udp_fd = -1;
+    listener->ref_count = 1;
     listener->callbacks = callbacks;
     pthread_mutex_init(&listener->lock, NULL);
     pthread_mutex_init(&listener->engine_lock, NULL);
@@ -603,35 +694,79 @@ err:
     return NULL;
 }
 
+uint16_t libp2p_net_quic_listener_port(const struct Libp2pQuicListener *listener)
+{
+    if (!listener)
+        return 0;
+    if (listener->local_addr.ss_family == AF_INET)
+        return ntohs(((const struct sockaddr_in *)&listener->local_addr)->sin_port);
+    if (listener->local_addr.ss_family == AF_INET6)
+        return ntohs(((const struct sockaddr_in6 *)&listener->local_addr)->sin6_port);
+    return 0;
+}
+
+void libp2p_net_quic_listener_stop(struct Libp2pQuicListener *listener)
+{
+    if (!listener)
+        return;
+    pthread_mutex_lock(&listener->lock);
+    listener->shutting_down = 1;
+    pthread_mutex_unlock(&listener->lock);
+}
+
+int libp2p_net_quic_listener_is_shutting_down(const struct Libp2pQuicListener *listener)
+{
+    if (!listener)
+        return 1;
+    struct Libp2pQuicListener *l = (struct Libp2pQuicListener *)listener;
+    pthread_mutex_lock(&l->lock);
+    int down = l->shutting_down;
+    pthread_mutex_unlock(&l->lock);
+    return down;
+}
+
 struct Libp2pV2Stream* libp2p_net_quic_listener_accept(struct Libp2pQuicListener *listener)
 {
-    if (!listener || listener->shutting_down)
+    if (!listener || libp2p_net_quic_listener_is_shutting_down(listener))
         return NULL;
 
     int waited = 0;
     while (waited < QUIC_LISTEN_ACCEPT_TIMEOUT_MS) {
+        if (libp2p_net_quic_listener_is_shutting_down(listener))
+            return NULL;
         pthread_mutex_lock(&listener->lock);
         struct quic_listen_conn *lc = listener_find_ready(listener);
         pthread_mutex_unlock(&listener->lock);
 
         if (lc) {
             struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)calloc(1, sizeof(*sc));
-            if (!sc) {
-                lsquic_stream_close(lc->stream);
-                free(lc);
+            struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
+            if (!sc || !stream) {
+                free(sc);
+                free(stream);
+                pthread_mutex_lock(&listener->engine_lock);
+                if (lc->stream && listener->engine && !listener->engine_stopped)
+                    lsquic_stream_close(lc->stream);
+                pthread_mutex_unlock(&listener->engine_lock);
+                quic_listen_conn_release(listener, lc, 0);
+                return NULL;
+            }
+            pthread_mutex_lock(&listener->engine_lock);
+            if (listener->engine_stopped || !listener->engine || !lc->stream) {
+                pthread_mutex_unlock(&listener->engine_lock);
+                free(sc);
+                free(stream);
+                quic_listen_conn_release(listener, lc, 0);
                 return NULL;
             }
             sc->listener = listener;
             sc->conn = lc;
             sc->ls_stream = lc->stream;
+            sc->conn_next = lc->streams;
+            lc->streams = sc;
+            listener_retain(listener);
+            pthread_mutex_unlock(&listener->engine_lock);
 
-            struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
-            if (!stream) {
-                free(sc);
-                lsquic_stream_close(lc->stream);
-                free(lc);
-                return NULL;
-            }
             stream->stream_context = sc;
             stream->read = quic_listen_stream_read;
             stream->write = quic_listen_stream_write;
@@ -654,20 +789,34 @@ void libp2p_net_quic_listener_free(struct Libp2pQuicListener *listener)
 {
     if (!listener)
         return;
-    listener->shutting_down = 1;
+    libp2p_net_quic_listener_stop(listener);
     pthread_mutex_lock(&listener->engine_lock);
-    if (listener->engine)
+    listener->engine_stopped = 1;
+    for (struct quic_listen_conn *lc = listener->pending; lc; lc = lc->next)
+        for (struct quic_listen_stream_ctx *sc = lc->streams; sc; sc = sc->conn_next)
+            sc->ls_stream = NULL;
+    if (listener->engine) {
+        /* lsquic v4 has no lsquic_engine_stop(): close live conns, flush
+         * CONNECTION_CLOSE frames, then destroy under engine_lock. */
+        for (struct quic_listen_conn *lc = listener->pending; lc; lc = lc->next)
+            if (lc->conn)
+                lsquic_conn_close(lc->conn);
+        lsquic_engine_process_conns(listener->engine);
+        if (lsquic_engine_has_unsent_packets(listener->engine))
+            lsquic_engine_send_unsent_packets(listener->engine);
         lsquic_engine_destroy(listener->engine);
+        listener->engine = NULL;
+    }
     pthread_mutex_unlock(&listener->engine_lock);
-    if (listener->udp_fd >= 0)
-        close(listener->udp_fd);
     libp2p_tls_identity_free(listener->tls_identity);
+    listener->tls_identity = NULL;
     for (size_t i = 0; i < listener->verified_peers_count; i++)
         free(listener->verified_peers[i]);
     free(listener->verified_peers);
-    pthread_mutex_destroy(&listener->engine_lock);
-    pthread_mutex_destroy(&listener->lock);
-    free(listener);
+    listener->verified_peers = NULL;
+    listener->verified_peers_count = 0;
+    listener->verified_peers_cap = 0;
+    listener_release(listener);
 }
 
 struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *accepted_stream)
@@ -680,9 +829,19 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
 
     struct Libp2pQuicListener *listener = sc->listener;
     struct quic_listen_conn *lc = sc->conn;
+    lsquic_stream_t *ready_stream = NULL;
+
+    pthread_mutex_lock(&listener->engine_lock);
+    if (listener->engine_stopped || !listener->engine || !lc->conn) {
+        quic_dbg("cannot open stream: underlying QUIC connection is gone\n");
+        pthread_mutex_unlock(&listener->engine_lock);
+        return NULL;
+    }
 
     /* Take a reference for the outbound stream we are about to create. */
+    pthread_mutex_lock(&listener->lock);
     lc->ref_count++;
+    pthread_mutex_unlock(&listener->lock);
 
     /* Reset state so the next on_new_stream callback is captured as the
      * outbound stream we are about to create. */
@@ -690,41 +849,49 @@ struct Libp2pV2Stream* libp2p_net_quic_conn_open_stream(struct Libp2pV2Stream *a
     lc->expecting_outbound = 1;
     lc->stream = NULL;
 
-    if (!lc->conn) {
-        quic_dbg("cannot open stream: underlying QUIC connection is gone\n");
-        return NULL;
-    }
-
     lsquic_conn_make_stream(lc->conn);
-    pthread_mutex_lock(&listener->engine_lock);
     lsquic_engine_process_conns(listener->engine);
 
     int waited = 0;
-    while (waited < QUIC_LISTEN_ACCEPT_TIMEOUT_MS) {
-        if (lc->stream_ready && lc->stream)
+    for (;;) {
+        if (lc->stream_ready && lc->stream) {
+            ready_stream = lc->stream;
             break;
-        quic_listener_pump_locked(listener, 10);
+        }
+        if (listener->engine_stopped || !listener->engine || !lc->conn ||
+            waited >= QUIC_LISTEN_ACCEPT_TIMEOUT_MS) {
+            break;
+        }
+        pthread_mutex_unlock(&listener->engine_lock);
+        quic_listener_pump(listener, 10);
         waited += 10;
+        pthread_mutex_lock(&listener->engine_lock);
     }
-    pthread_mutex_unlock(&listener->engine_lock);
 
-    if (!lc->stream_ready || !lc->stream) {
+    if (!ready_stream) {
         quic_dbg("timed out waiting for outbound QUIC stream\n");
+        pthread_mutex_unlock(&listener->engine_lock);
+        quic_listen_conn_release(listener, lc, 0);
         return NULL;
     }
 
     struct quic_listen_stream_ctx *new_sc = (struct quic_listen_stream_ctx *)calloc(1, sizeof(*new_sc));
-    if (!new_sc)
-        return NULL;
-    new_sc->listener = listener;
-    new_sc->conn = lc;
-    new_sc->ls_stream = lc->stream;
-
     struct Libp2pV2Stream *stream = (struct Libp2pV2Stream *)calloc(1, sizeof(*stream));
-    if (!stream) {
+    if (!new_sc || !stream) {
         free(new_sc);
+        free(stream);
+        pthread_mutex_unlock(&listener->engine_lock);
+        quic_listen_conn_release(listener, lc, 0);
         return NULL;
     }
+    new_sc->listener = listener;
+    new_sc->conn = lc;
+    new_sc->ls_stream = ready_stream;
+    new_sc->conn_next = lc->streams;
+    lc->streams = new_sc;
+    listener_retain(listener);
+    pthread_mutex_unlock(&listener->engine_lock);
+
     stream->stream_context = new_sc;
     stream->read = quic_listen_stream_read;
     stream->write = quic_listen_stream_write;
@@ -770,10 +937,18 @@ int libp2p_net_quic_conn_remote_multiaddr(struct Libp2pV2Stream *stream,
     if (!stream || !buf || buflen == 0)
         return -1;
     struct quic_listen_stream_ctx *sc = (struct quic_listen_stream_ctx *)stream->stream_context;
-    if (!sc || !sc->conn || !sc->conn->conn)
+    if (!sc || !sc->listener || !sc->conn)
         return -1;
+    struct Libp2pQuicListener *listener = sc->listener;
+    pthread_mutex_lock(&listener->engine_lock);
+    if (listener->engine_stopped || !sc->conn->conn) {
+        pthread_mutex_unlock(&listener->engine_lock);
+        return -1;
+    }
     const struct sockaddr *local = NULL, *peer = NULL;
-    if (lsquic_conn_get_sockaddr(sc->conn->conn, &local, &peer) != 0 || !peer)
+    int rc = lsquic_conn_get_sockaddr(sc->conn->conn, &local, &peer);
+    pthread_mutex_unlock(&listener->engine_lock);
+    if (rc != 0 || !peer)
         return -1;
     char ip[INET6_ADDRSTRLEN];
     unsigned port = 0;
@@ -810,6 +985,23 @@ struct Libp2pQuicListener* libp2p_net_quic_listener_new(const char *ip_address, 
     (void)private_key;
     (void)callbacks;
     return NULL;
+}
+
+uint16_t libp2p_net_quic_listener_port(const struct Libp2pQuicListener *listener)
+{
+    (void)listener;
+    return 0;
+}
+
+void libp2p_net_quic_listener_stop(struct Libp2pQuicListener *listener)
+{
+    (void)listener;
+}
+
+int libp2p_net_quic_listener_is_shutting_down(const struct Libp2pQuicListener *listener)
+{
+    (void)listener;
+    return 1;
 }
 
 struct Libp2pV2Stream* libp2p_net_quic_listener_accept(struct Libp2pQuicListener *listener)
