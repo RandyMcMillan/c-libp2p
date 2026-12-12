@@ -68,6 +68,40 @@ void libp2p_tls_identity_set_peer_verified_callback(struct Libp2pTlsIdentity *id
                                                     void (*cb)(void *ctx, const char *peer_id),
                                                     void *ctx);
 
+/**
+ * Extract the libp2p peer ID authenticated by the connected SSL session's
+ * peer certificate. Caller frees *peer_id_out. Returns 1 on success.
+ */
+int libp2p_tls_peer_id_from_ssl(SSL *ssl,
+                                const noise_identity_callbacks_t *callbacks,
+                                char **peer_id_out);
+
+/**
+ * Server-side libp2p TLS 1.3 stream handshake over an established transport
+ * (TCP or WebSocket) after multistream-select negotiates "/tls/1.0.0".
+ * Takes ownership of `underlying` (closing the returned stream closes it;
+ * on failure `underlying` is closed and NULL returned). If remote_peer_id_out
+ * is non-NULL, stores the malloc'd authenticated peer ID (caller frees).
+ */
+struct Libp2pV2Stream* libp2p_tls_stream_server(struct Libp2pV2Stream *underlying,
+                                                struct Libp2pTlsIdentity *identity,
+                                                const noise_identity_callbacks_t *callbacks,
+                                                char **remote_peer_id_out);
+
+/**
+ * Client-side libp2p TLS 1.3 stream handshake for outbound TCP/WS dials.
+ * If expected_peer_id is non-NULL, fails unless the peer certificate
+ * authenticates that exact peer ID.
+ */
+struct Libp2pV2Stream* libp2p_tls_stream_client(struct Libp2pV2Stream *underlying,
+                                                struct Libp2pTlsIdentity *identity,
+                                                const noise_identity_callbacks_t *callbacks,
+                                                const char *expected_peer_id);
+
+ssize_t libp2p_tls_stream_read(struct Libp2pV2Stream *stream, unsigned char *buf, size_t count);
+ssize_t libp2p_tls_stream_write(struct Libp2pV2Stream *stream, const unsigned char *buf, size_t count);
+void libp2p_tls_stream_close(struct Libp2pV2Stream *stream);
+
 #ifdef __cplusplus
 }
 #endif

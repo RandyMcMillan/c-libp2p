@@ -450,6 +450,21 @@ SSL_CTX* libp2p_tls_identity_ssl_ctx(struct Libp2pTlsIdentity *identity)
     return identity->ssl_ctx;
 }
 
+int libp2p_tls_peer_id_from_ssl(SSL *ssl,
+                                const noise_identity_callbacks_t *callbacks,
+                                char **peer_id_out)
+{
+    if (!ssl || !callbacks || !peer_id_out)
+        return 0;
+    *peer_id_out = NULL;
+    X509 *cert = SSL_get_peer_certificate(ssl);
+    if (!cert)
+        return 0;
+    int ok = tls_peer_id_from_cert(cert, callbacks, peer_id_out);
+    X509_free(cert);
+    return ok;
+}
+
 int libp2p_tls_verify_peer_cert(X509 *cert,
                                 const char *expected_peer_id,
                                 const noise_identity_callbacks_t *callbacks)
