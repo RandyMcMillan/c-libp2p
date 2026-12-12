@@ -13,6 +13,9 @@ struct Libp2pV2Stream* libp2p_yamux_stream_accept(struct YamuxSession* session);
 /* Set (timeout_ms > 0) or clear (timeout_ms <= 0) a per-stream read deadline
  * relative to now; a read that hits the deadline returns -1. */
 void libp2p_yamux_stream_set_read_timeout(struct Libp2pV2Stream* stream, int timeout_ms);
+/* Race-free cross-thread cancel: sends RST and wakes a blocked reader; the
+ * owning thread still calls stream->close() to release the stream. */
+void libp2p_yamux_stream_cancel(struct Libp2pV2Stream* stream);
 void libp2p_yamux_session_free(struct YamuxSession* session);
 
 /**

@@ -686,6 +686,23 @@ static ssize_t yamux_stream_read(struct Libp2pV2Stream* stream, unsigned char* b
     }
 }
 
+void libp2p_yamux_stream_cancel(struct Libp2pV2Stream* stream) {
+    if (stream == NULL)
+        return;
+    struct YamuxStreamContext* ctx = yamux_stream_ctx_acquire_io(stream);
+    if (ctx == NULL)
+        return;
+    struct YamuxSession* session = ctx->session;
+    if (!ctx->closed && !session->closed && session->underlying_stream != NULL)
+        yamux_send_header(session, YAMUX_TYPE_DATA, YAMUX_FLAG_RST, ctx->stream_id, 0);
+    pthread_mutex_lock(&ctx->buf_mutex);
+    ctx->closed = 1;
+    pthread_cond_broadcast(&ctx->buf_cond);
+    pthread_cond_broadcast(&ctx->window_cond);
+    pthread_mutex_unlock(&ctx->buf_mutex);
+    yamux_stream_ctx_release(ctx);
+}
+
 static void yamux_stream_close(struct Libp2pV2Stream* stream) {
     if (stream == NULL)
         return;
