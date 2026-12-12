@@ -212,43 +212,47 @@ int libp2p_routing_dht_handle_get_providers(struct Stream* stream, struct Kademl
 
 	// Can I provide it locally?
 	struct DatastoreRecord* datastore_record = NULL;
-	if (protocol_context->datastore->datastore_get((unsigned char*)message->key, message->key_size, &datastore_record, protocol_context->datastore)) {
+	if (protocol_context->datastore != NULL && protocol_context->datastore->datastore_get != NULL &&
+	    protocol_context->datastore->datastore_get((unsigned char*)message->key, message->key_size, &datastore_record, protocol_context->datastore)) {
 		// we can provide this hash from our datastore
 		libp2p_datastore_record_free(datastore_record);
 		libp2p_logger_debug("dht_protocol", "I can provide myself as a provider for this key.\n");
 		message->provider_peer_head = libp2p_utils_linked_list_new();
 		message->provider_peer_head->item = libp2p_peer_copy(libp2p_peerstore_get_local_peer(protocol_context->peer_store));
 	} else {
-		/* return ALL announced providers for the key (kubo returns up to
-		 * 20). The previous first-match-only reply deadlocked the #51
-		 * rendezvous: the last provide hid the other node, so the side the
-		 * tie-break expected to dial never saw its peer — a ~50% gate
-		 * flake depending on provide order. */
+		/* Return all unexpired announced providers for the key (up to 20,
+		 * randomly sampled like Kubo so load spreads across providers).
+		 * ProviderStore locks internally: DHT stream threads add and query
+		 * concurrently. */
+		unsigned char** provider_ids = NULL;
+		int* provider_id_sizes = NULL;
+		int found = libp2p_providerstore_get_providers(protocol_context->provider_store,
+		                                               (unsigned char*)message->key, message->key_size,
+		                                               LIBP2P_PROVIDER_MAX_RETURNED,
+		                                               &provider_ids, &provider_id_sizes);
 		int matched = 0;
-		struct ProviderStore* ps = protocol_context->provider_store;
-		for (int i = 0; ps != NULL && ps->provider_entries != NULL &&
-		     i < ps->provider_entries->total && matched < 20; i++) {
-			struct ProviderEntry* cur =
-				(struct ProviderEntry*)libp2p_utils_vector_get(ps->provider_entries, i);
-			if (cur == NULL || cur->hash_size != message->key_size ||
-			    memcmp(cur->hash, message->key, message->key_size) != 0)
-				continue;
+		for (int i = 0; i < found; i++) {
 			struct Libp2pPeer* peer =
-				libp2p_peerstore_get_peer(protocol_context->peer_store, cur->peer_id, cur->peer_id_size);
-			if (peer == NULL)
-				continue;
-			if (message->provider_peer_head == NULL) {
-				message->provider_peer_head = libp2p_utils_linked_list_new();
-				message->provider_peer_head->item = libp2p_peer_copy(peer);
-			} else {
-				struct Libp2pLinkedList* current = message->provider_peer_head;
-				while (current->next != NULL)
-					current = current->next;
-				current->next = libp2p_utils_linked_list_new();
-				current->next->item = libp2p_peer_copy(peer);
+				libp2p_peerstore_get_peer(protocol_context->peer_store, provider_ids[i], provider_id_sizes[i]);
+			if (peer != NULL) {
+				struct Libp2pLinkedList* node = libp2p_utils_linked_list_new();
+				if (node != NULL) {
+					node->item = libp2p_peer_copy(peer);
+					if (message->provider_peer_head == NULL) {
+						message->provider_peer_head = node;
+					} else {
+						struct Libp2pLinkedList* tail = message->provider_peer_head;
+						while (tail->next != NULL)
+							tail = tail->next;
+						tail->next = node;
+					}
+					matched++;
+				}
 			}
-			matched++;
+			free(provider_ids[i]);
 		}
+		free(provider_ids);
+		free(provider_id_sizes);
 		if (matched > 0) {
 			libp2p_logger_debug("dht_protocol", "I can provide %d provider(s) for this key.\n", matched);
 		} else {

@@ -262,28 +262,28 @@ int test_dht_add_provider_requires_authenticated_self(void) {
 
 	if (dht_test_add_one(s, &w, &ctx, other_id, "/ip4/127.0.0.1/tcp/4001", "k1", NULL) != 0)
 		goto exit;
-	if (prov->provider_entries->total != 0 || w.outbound != NULL)
+	if (libp2p_providerstore_count(prov) != 0 || w.outbound != NULL)
 		goto exit;
 
 	char bad_suffix[256];
 	snprintf(bad_suffix, sizeof(bad_suffix), "/ip4/127.0.0.1/tcp/4001/p2p/%s", other_id);
 	if (dht_test_add_one(s, &w, &ctx, remote_id, bad_suffix, "k2", NULL) != 0)
 		goto exit;
-	if (prov->provider_entries->total != 0 || w.outbound != NULL)
+	if (libp2p_providerstore_count(prov) != 0 || w.outbound != NULL)
 		goto exit;
 
 	char good_suffix[256];
 	snprintf(good_suffix, sizeof(good_suffix), "/ip4/127.0.0.1/tcp/4001/p2p/%s", remote_id);
 	if (!dht_test_add_one(s, &w, &ctx, remote_id, good_suffix, "k3", &reply))
 		goto exit;
-	if (reply == NULL || reply->message_type != MESSAGE_TYPE_ADD_PROVIDER || prov->provider_entries->total != 1)
+	if (reply == NULL || reply->message_type != MESSAGE_TYPE_ADD_PROVIDER || libp2p_providerstore_count(prov) != 1)
 		goto exit;
 	libp2p_message_free(reply);
 	reply = NULL;
 
 	if (!dht_test_add_one(s, &w, &ctx, remote_id, NULL, "k4", &reply))
 		goto exit;
-	if (prov->provider_entries->total != 2)
+	if (libp2p_providerstore_count(prov) != 2)
 		goto exit;
 	libp2p_message_free(reply);
 	reply = NULL;
@@ -292,7 +292,7 @@ int test_dht_add_provider_requires_authenticated_self(void) {
 	w.sc.remote_peer_id = NULL;
 	if (dht_test_add_one(s, &w, &ctx, remote_id, NULL, "k5", NULL) != 0)
 		goto exit;
-	if (prov->provider_entries->total != 2 || w.outbound != NULL)
+	if (libp2p_providerstore_count(prov) != 2 || w.outbound != NULL)
 		goto exit;
 
 	ok = 1;
