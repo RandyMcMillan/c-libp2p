@@ -27,6 +27,10 @@ int libp2p_routing_dht_can_handle(const struct StreamMessage* msg) {
 	char* result = strnstr((char*)msg->data, "/ipfs/kad", msg->data_size);
 	if (result != NULL && result == (char*)msg->data)
 		return 1;
+	/* Kubo auto/LAN mode registers only /ipfs/lan/kad/1.0.0. */
+	if (msg->data_size == strlen("/ipfs/lan/kad/1.0.0\n") &&
+	    memcmp(msg->data, "/ipfs/lan/kad/1.0.0\n", msg->data_size) == 0)
+		return 1;
 	return 0;
 }
 
